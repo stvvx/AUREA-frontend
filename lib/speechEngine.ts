@@ -1,0 +1,2094 @@
+
+
+import { Platform } from 'react-native';
+import * as Speech from 'expo-speech';
+import {
+  AudioModule,
+  createAudioPlayer,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  RecordingPresets,
+  type AudioPlayer,
+  type AudioRecorder,
+  type AudioStatus,
+} from 'expo-audio';
+import * as FileSystem from 'expo-file-system/legacy';
+import {
+  API_BASE_URL,
+  sendLoloAudioSTT,
+} from '../services/loloApi';
+
+
+const NativeAudioRecorder = AudioModule.AudioRecorder;
+
+export type VisemeCallback = (
+  amplitude: number,
+  phoneme: string
+) => void;
+
+export interface SpeechOptions {
+  language?: string;
+  rate?: number;
+  pitch?: number;
+  voiceIdentifier?: string;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: (error: any) => void;
+}
+
+// ===========================================================================
+// WORD-TIMING SCHEDULE TYPES
+// ===========================================================================
+
+type WordScheduleItem = {
+  startSec: number;
+  endSec: number;
+  text: string;
+  syllables: number;
+  closedStart: boolean;
+};
+
+class SpeechEngine {
+  private isWeb = Platform.OS === 'web';
+
+  private handsFreeActive = false;
+private vadTimer: any = null;
+private handsFreeRecorder: AudioRecorder | null = null;
+
+  private handsFreeSession = 0;
+  private handsFreeStopping: Promise<unknown> = Promise.resolve();
+  private webFinalizeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Browser STT only
+  private recognition: any = null;
+
+  // State
+  private isSpeakingActive = false;
+  private isListeningActive = false;
+
+  // Visemes
+  private visemeListeners: Set<VisemeCallback> = new Set();
+  private visemeTimer: any = null;
+
+  // Word-timing lip sync state
+  private lastPositionSec = 0;
+  private lastDurationSec = 0;
+  private wordSchedule: WordScheduleItem[] = [];
+  private currentSpeechText = '';
+
+  // Native server-generated MP3 audio
+  private currentSound: AudioPlayer | null = null;
+
+  // Web server-generated audio
+  private currentWebAudio: any = null;
+  private currentWebAudioUrl: string | null = null;
+
+  // Prevent old TTS requests from playing
+  private speechRequestId = 0;
+  private nativePlaybackModeConfigured = false;
+
+  // Keep repeated phrases off the network without retaining unbounded audio.
+  private speechAudioCache = new Map<string, any>();
+  private speechAudioCacheBytes = 0;
+
+  // Native recording
+  private nativeRecording: AudioRecorder | null = null;
+
+  private nativeRecordingCallback:
+    ((text: string, isFinal: boolean) => void) | null = null;
+
+  private nativeErrorCallback:
+    ((error: any) => void) | null = null;
+
+  private nativeEndCallback:
+    (() => void) | null = null;
+
+  constructor() {
+    void this.initEngine();
+  }
+
+  // ===========================================================================
+  // INITIALIZATION
+  // ===========================================================================
+
+  private async initEngine(): Promise<void> {
+    /*
+     * IMPORTANT:
+     * Do NOT call expo-speech on Web.
+     *
+     * The Flask service handles TTS.
+     * Browser SpeechRecognition is only for STT.
+     */
+
+    if (this.isWeb) {
+      if (typeof window === 'undefined') {
+        return;
+      }
+
+      this.initWebRecognition();
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // NATIVE
+    // -------------------------------------------------------------------------
+
+    /*
+     * We don't need native voice discovery for server-side TTS.
+     *
+     * Keep expo-speech imported because the project may still use it elsewhere,
+     * but DO NOT call getAvailableVoicesAsync().
+     */
+
+    console.log('[LOLO SPEECH] Native speech engine initialized.');
+  }
+
+  private initWebRecognition(): void {
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    try {
+      const SpeechRecognition =
+        (window as any).SpeechRecognition ||
+        (window as any).webkitSpeechRecognition;
+
+      if (!SpeechRecognition) {
+        console.warn(
+          '[LOLO STT] Browser SpeechRecognition is not available.'
+        );
+        this.recognition = null;
+        return;
+      }
+
+      this.recognition = new SpeechRecognition();
+
+      this.recognition.continuous = false;
+      this.recognition.interimResults = true;
+      this.recognition.lang = 'fil-PH';
+
+      console.log('[LOLO STT] Browser SpeechRecognition initialized.');
+    } catch (error) {
+      console.error(
+        '[LOLO STT] Failed to initialize browser recognition:',
+        error
+      );
+
+      this.recognition = null;
+    }
+  }
+
+  // ===========================================================================
+  // VISEME / LIP SYNC
+  // ===========================================================================
+
+  public registerVisemeListener(
+    cb: VisemeCallback
+  ): () => void {
+    this.visemeListeners.add(cb);
+
+    return () => {
+      this.visemeListeners.delete(cb);
+    };
+  }
+
+  private emitViseme(
+    amplitude: number,
+    phoneme: string = 'A'
+  ): void {
+    this.visemeListeners.forEach((cb) => {
+      try {
+        cb(amplitude, phoneme);
+      } catch {}
+    });
+  }
+
+  private async configureNativePlaybackMode(): Promise<void> {
+    
+    await setAudioModeAsync({
+      allowsRecording: false,
+      playsInSilentMode: true,
+      shouldPlayInBackground: false,
+    });
+    this.nativePlaybackModeConfigured = true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // WORD SCHEDULE BUILDER
+  //
+  // Spreads the spoken text's words across the real audio duration,
+  // weighted by an estimated syllable count per word. Words that end
+  // in punctuation (. , ! ? ; :) reserve a small shared pause budget
+  // so the mouth actually closes on natural breaks instead of
+  // chattering nonstop through the whole clip.
+  // ---------------------------------------------------------------------------
+
+  private buildWordSchedule(
+    text: string,
+    durationSec: number
+  ): void {
+    const raw = (text || '').trim();
+
+    if (!raw || durationSec <= 0) {
+      this.wordSchedule = [];
+      return;
+    }
+
+    const tokens = raw.split(/\s+/).filter(Boolean);
+
+    if (!tokens.length) {
+      this.wordSchedule = [];
+      return;
+    }
+
+    const vowelPattern = /[aeiouAEIOU]/g;
+
+    const items = tokens.map((token) => {
+      const clean = token.replace(
+        /[^\p{L}\p{N}]/gu,
+        ''
+      );
+
+      const vowelMatches = clean.match(vowelPattern);
+
+      const syllables = Math.max(
+        1,
+        vowelMatches
+          ? vowelMatches.length
+          : Math.ceil(clean.length / 3)
+      );
+
+      const endsWithPause = /[.,!?;:]$/.test(token);
+      const closedStart = /^[mbp]/i.test(clean);
+
+      // Weight each word's share of the speaking budget by its
+      // syllable count, with a floor so even one-syllable words
+      // still get visible airtime.
+      const weight = Math.max(1, syllables);
+
+      return {
+        clean,
+        syllables,
+        endsWithPause,
+        closedStart,
+        weight,
+      };
+    });
+
+    const totalWeight =
+      items.reduce((sum, i) => sum + i.weight, 0) || 1;
+
+    // Reserve a modest pause budget for punctuation breaks, capped
+    // so it can never eat more than a quarter of the clip.
+    const pauseCount = items.filter(
+      (i) => i.endsWithPause
+    ).length;
+
+    const pauseBudget = Math.min(
+      durationSec * 0.25,
+      pauseCount * 0.18
+    );
+
+    const speakingBudget = Math.max(
+      0.1,
+      durationSec - pauseBudget
+    );
+
+    const perPause =
+      pauseCount > 0
+        ? pauseBudget / pauseCount
+        : 0;
+
+    let cursor = 0;
+
+    const schedule: WordScheduleItem[] = [];
+
+    items.forEach((item) => {
+      const wordDuration =
+        (item.weight / totalWeight) *
+        speakingBudget;
+
+      const start = cursor;
+      const end = start + wordDuration;
+
+      schedule.push({
+        startSec: start,
+        endSec: end,
+        text: item.clean,
+        syllables: item.syllables,
+        closedStart: item.closedStart,
+      });
+
+      cursor =
+        end +
+        (item.endsWithPause ? perPause : 0);
+    });
+
+    this.wordSchedule = schedule;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Given the current playback position, find which scheduled word
+  // it falls in and produce a mouth-open pulse for that word's
+  // current syllable.
+  // ---------------------------------------------------------------------------
+
+  private computeVisemeFromSchedule(
+    positionSec: number
+  ): { amplitude: number; phoneme: string } {
+    if (!this.wordSchedule.length) {
+      return { amplitude: 0, phoneme: 'neutral' };
+    }
+
+    const word = this.wordSchedule.find(
+      (w) =>
+        positionSec >= w.startSec &&
+        positionSec <= w.endSec
+    );
+
+    if (!word) {
+      // We're in a pause between words.
+      return { amplitude: 0.05, phoneme: 'M' };
+    }
+
+    const span = Math.max(
+      0.001,
+      word.endSec - word.startSec
+    );
+
+    const localT = Math.min(
+      1,
+      Math.max(0, (positionSec - word.startSec) / span)
+    );
+
+    // Simulate one open/close pulse per syllable across the word.
+    const pulsePosition = localT * word.syllables;
+    const pulseFrac =
+      pulsePosition - Math.floor(pulsePosition);
+
+    const bump = Math.sin(pulseFrac * Math.PI);
+
+    let amplitude = 0.15 + bump * 0.65;
+
+    // Closed-mouth consonants (m/b/p) at the start of a word keep
+    // the mouth mostly shut for the first part of that word.
+    if (word.closedStart && localT < 0.25) {
+      amplitude *= 0.25;
+    }
+
+    amplitude = Math.max(0.05, Math.min(1, amplitude));
+
+    const phoneme =
+      word.closedStart && localT < 0.25 ? 'M' : 'A';
+
+    return { amplitude, phoneme };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Starts the lip-sync tick loop for a given spoken text. Reads the
+  // real playback position (updated elsewhere via playbackStatusUpdate
+  // on native / timeupdate on web) and drives the mouth from the word
+  // schedule once the real audio duration is known. Before duration is
+  // known, uses a brief soft idle motion so the mouth isn't frozen.
+  // ---------------------------------------------------------------------------
+
+  private startVisemeAnimation(text: string): void {
+    this.stopVisemeAnimation();
+
+    this.currentSpeechText = text;
+    this.wordSchedule = [];
+    this.lastPositionSec = 0;
+    // NOTE: do not reset lastDurationSec here — on some platforms
+    // duration is known slightly before play() resolves, and we
+    // don't want to throw that away.
+
+    const startedAt = Date.now();
+
+    this.visemeTimer = setInterval(() => {
+      if (
+        !this.wordSchedule.length &&
+        this.lastDurationSec > 0.1
+      ) {
+        this.buildWordSchedule(
+          this.currentSpeechText,
+          this.lastDurationSec
+        );
+      }
+
+      if (!this.wordSchedule.length) {
+        // Duration not known yet — gentle idle motion so the mouth
+        // isn't frozen while we wait for the first status update.
+        const t = (Date.now() - startedAt) / 1000;
+
+        const amplitude =
+          0.15 +
+          ((Math.sin(t * 6) + 1) / 2) * 0.25;
+
+        this.emitViseme(amplitude, 'A');
+        return;
+      }
+
+      const { amplitude, phoneme } =
+        this.computeVisemeFromSchedule(
+          this.lastPositionSec
+        );
+
+      this.emitViseme(amplitude, phoneme);
+    }, 40);
+  }
+
+  private stopVisemeAnimation(): void {
+    if (this.visemeTimer) {
+      clearInterval(this.visemeTimer);
+      this.visemeTimer = null;
+    }
+
+    this.wordSchedule = [];
+    this.currentSpeechText = '';
+    this.lastPositionSec = 0;
+    this.lastDurationSec = 0;
+
+    this.emitViseme(
+      0,
+      'neutral'
+    );
+  }
+
+  // ===========================================================================
+  // TEXT TO SPEECH
+  // ===========================================================================
+
+  public speak(
+    text: string,
+    onStart?: () => void,
+    onEnd?: () => void,
+    options?: SpeechOptions
+  ): void {
+    const cleanText = text
+      .replace(/\[ACTION:[A-Z_]+\]/g, '')
+      .trim();
+
+    if (!cleanText) {
+      onEnd?.();
+      return;
+    }
+
+    console.log(
+      '[LOLO TTS] Speaking:',
+      cleanText
+    );
+
+    // Stop previous audio
+    this.stop();
+    this.stopHandsFree();
+
+    this.isSpeakingActive = true;
+
+    const rate =
+      options?.rate ?? 0.92;
+
+    const language =
+      options?.language ?? 'fil-PH';
+
+    const pitch =
+      options?.pitch ?? 0.95;
+
+    void this.playServerTTSAudio(
+      cleanText,
+      rate,
+      pitch,
+      language,
+      onStart,
+      onEnd,
+      options?.onError
+    );
+  }
+
+  /**
+   * Play pre-fetched base64 audio directly without another TTS request.
+   */
+  public speakFromBase64(
+    audioBase64: string,
+    text: string,
+    onStart?: () => void,
+    onEnd?: () => void,
+  ): void {
+    if (!audioBase64) {
+      onEnd?.();
+      return;
+    }
+    this.stop();
+    this.stopHandsFree();
+    this.isSpeakingActive = true;
+    const requestId = ++this.speechRequestId;
+    void this.playServerTTSAudioFromBase64(audioBase64, text, requestId, onStart, onEnd);
+  }
+
+  private async playServerTTSAudioFromBase64(
+    audioBase64: string,
+    text: string,
+    requestId: number,
+    onStart?: () => void,
+    onEnd?: () => void,
+  ): Promise<void> {
+    if (requestId !== this.speechRequestId) return;
+    const playbackInitStartedAt = Date.now();
+    console.log('[LATENCY] audio_playback_initialization_start=0ms');
+
+    if (this.isWeb) {
+      await this.playWebAudio(
+        audioBase64,
+        text,
+        requestId,
+        onStart,
+        onEnd,
+        playbackInitStartedAt
+      );
+      return;
+    }
+
+    let fileUri: string | null = null;
+    try {
+      const cacheDirectory = FileSystem.cacheDirectory;
+      if (!cacheDirectory) throw new Error('No cache dir');
+
+      fileUri = `${cacheDirectory}lolo_${Date.now()}.mp3`;
+      await FileSystem.writeAsStringAsync(fileUri, audioBase64, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+
+      if (requestId !== this.speechRequestId) {
+        await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+        return;
+      }
+      await this.handsFreeStopping;
+      await this.configureNativePlaybackMode();
+
+      const sound = createAudioPlayer({ uri: fileUri });
+
+     const loadDeadline = Date.now() + 8000;
+while (!sound.isLoaded && Date.now() < loadDeadline) {
+  await new Promise((r) => setTimeout(r, 50));
+}
+if (!sound.isLoaded) {
+  console.warn('[LOLO TTS] isLoaded still false, trying play() anyway.');
+}
+
+      sound.volume = 1.0;
+      this.currentSound = sound;
+      let playbackStarted = false;
+
+      sound.addListener('playbackStatusUpdate', (s: any) => {
+        if (!s.isLoaded) return;
+        if (s.playing && !playbackStarted) {
+          playbackStarted = true;
+          console.log(
+            `[LATENCY] audio_playback_started_since_init=${Date.now() - playbackInitStartedAt}ms`
+          );
+          onStart?.();
+        }
+        if (typeof s.currentTime === 'number') this.lastPositionSec = s.currentTime;
+        if (typeof s.duration === 'number' && s.duration > 0) this.lastDurationSec = s.duration;
+      });
+
+      sound.addListener('playbackStatusUpdate', (s: any) => {
+        if (!s.isLoaded || !s.didJustFinish) return;
+        this.isSpeakingActive = false;
+        this.stopVisemeAnimation();
+        if (this.currentSound === sound) this.currentSound = null;
+        sound.remove();
+        if (fileUri) FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+        onEnd?.();
+      });
+
+      if (requestId !== this.speechRequestId) { sound.remove(); return; }
+
+      this.startVisemeAnimation(text);
+      sound.play();
+      console.log(
+        `[LATENCY] audio_playback_initialization=${Date.now() - playbackInitStartedAt}ms`
+      );
+    } catch {
+      this.isSpeakingActive = false;
+      this.stopVisemeAnimation();
+      if (this.currentSound) { try { this.currentSound.pause(); } catch {} this.currentSound.remove(); this.currentSound = null; }
+      if (fileUri) FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+      onEnd?.();
+    }
+  }
+
+  public speakInstant(
+    text: string,
+    onStart?: () => void,
+    onEnd?: () => void
+  ): void {
+    if (!text.trim()) return;
+
+    void Speech.stop();
+    Speech.speak(text, {
+      language: 'fil-PH',
+      rate: 0.96,
+      pitch: 0.95,
+      onStart,
+      onDone: onEnd,
+      onStopped: onEnd,
+      onError: onEnd,
+    });
+  }
+
+  // ===========================================================================
+  // SERVER-GENERATED AUDIO PLAYBACK
+  // ===========================================================================
+
+  private async playServerTTSAudio(
+    text: string,
+    rate: number,
+    pitch: number,
+    language: string,
+    onStart?: () => void,
+    onEnd?: () => void,
+    onError?: (error: any) => void
+  ): Promise<void> {
+    const requestId =
+      ++this.speechRequestId;
+
+    let fileUri: string | null = null;
+
+    try {
+      console.log(
+        '[LOLO TTS] Requesting server-generated audio...'
+      );
+
+      // -----------------------------------------------------------------------
+      // BACKEND
+      // -----------------------------------------------------------------------
+
+      const backendUrl = API_BASE_URL;
+
+      console.log(
+        '[LOLO TTS] Backend:',
+        backendUrl
+      );
+
+      const cacheKey = JSON.stringify([backendUrl, text, rate, pitch, language]);
+      let result = this.speechAudioCache.get(cacheKey);
+      if (!result) {
+        const response = await fetch(
+          `${backendUrl}/api/lolo/speech/tts`,
+          {
+            method: 'POST',
+
+            headers: {
+              'Content-Type':
+                'application/json',
+            },
+
+            body: JSON.stringify({
+              text,
+
+              language:
+                language || 'fil',
+
+              speechRate:
+                rate,
+
+              speechPitch:
+                pitch,
+            }),
+          }
+        );
+
+        console.log(
+          '[LOLO TTS] Flask status:',
+          response.status
+        );
+
+        try {
+          result =
+            await response.json();
+        } catch {
+          throw new Error(
+            'Flask returned invalid JSON.'
+          );
+        }
+
+        if (
+          !response.ok ||
+          !result.success
+        ) {
+          throw new Error(
+            result.error ||
+              `TTS request failed: ${response.status}`
+          );
+        }
+
+        if (
+          !result.audioBase64 ||
+          typeof result.audioBase64 !==
+            'string'
+        ) {
+          throw new Error(
+            'The TTS service returned no audio.'
+          );
+        }
+        const bytes = result.audioBase64.length;
+        const maxBytes = 4 * 1024 * 1024;
+        if (bytes <= maxBytes) {
+          while (this.speechAudioCache.size >= 8 || this.speechAudioCacheBytes + bytes > maxBytes) {
+            const oldest = this.speechAudioCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.speechAudioCacheBytes -= this.speechAudioCache.get(oldest).audioBase64.length;
+            this.speechAudioCache.delete(oldest);
+          }
+          this.speechAudioCache.set(cacheKey, result);
+          this.speechAudioCacheBytes += bytes;
+        }
+      }
+
+      console.log(
+        '[LOLO TTS] Audio received.',
+        'Base64 length:',
+        result.audioBase64.length,
+        'Voice:',
+        result.voiceId
+      );
+
+      // -----------------------------------------------------------------------
+      // CANCEL CHECK
+      // -----------------------------------------------------------------------
+
+      if (
+        requestId !==
+        this.speechRequestId
+      ) {
+        console.log(
+          '[LOLO TTS] Request cancelled before playback.'
+        );
+
+        return;
+      }
+
+      // =========================================================================
+      // WEB PLAYBACK
+      // =========================================================================
+
+      if (this.isWeb) {
+        await this.playWebAudio(
+          result.audioBase64,
+          text,
+          requestId,
+          onStart,
+          onEnd
+        );
+
+        return;
+      }
+
+      // =========================================================================
+      // NATIVE PLAYBACK
+      // =========================================================================
+
+      const cacheDirectory =
+        FileSystem.cacheDirectory;
+
+      if (!cacheDirectory) {
+        throw new Error(
+          'Expo cache directory is unavailable.'
+        );
+      }
+
+      fileUri =
+        `${cacheDirectory}lolo_${Date.now()}.mp3`;
+
+      console.log(
+        '[LOLO TTS] Writing MP3:',
+        fileUri
+      );
+
+      await FileSystem.writeAsStringAsync(
+        fileUri,
+        result.audioBase64,
+        {
+          encoding:
+            FileSystem.EncodingType.Base64,
+        }
+      );
+
+      if (
+        requestId !==
+        this.speechRequestId
+      ) {
+        try {
+          await FileSystem.deleteAsync(
+            fileUri,
+            {
+              idempotent: true,
+            }
+          );
+        } catch {}
+
+        return;
+      }
+
+      console.log(
+        '[LOLO TTS] MP3 written successfully.'
+      );
+
+      // -----------------------------------------------------------------------
+      // NATIVE AUDIO MODE
+      // -----------------------------------------------------------------------
+      await this.handsFreeStopping;
+      await this.configureNativePlaybackMode();
+
+      // -----------------------------------------------------------------------
+// CREATE SOUND
+// -----------------------------------------------------------------------
+
+console.log('[LOLO TTS] Loading MP3...');
+
+const fileInfo = await FileSystem.getInfoAsync(fileUri);
+
+console.log(
+  '[LOLO TTS] File check:',
+  fileUri,
+  fileInfo
+);
+
+if (!fileInfo.exists) {
+  throw new Error(
+    `[LOLO TTS] MP3 file does not exist: ${fileUri}`
+  );
+}
+
+const sound = createAudioPlayer({
+  uri: fileUri,
+});
+
+const loadDeadline = Date.now() + 8000;
+while (!sound.isLoaded && Date.now() < loadDeadline) {
+  await new Promise((r) => setTimeout(r, 50));
+}
+if (!sound.isLoaded) {
+  console.warn('[LOLO TTS] isLoaded still false, trying play() anyway.');
+}
+      sound.volume = 1.0;
+      sound.setPlaybackRate(1.0);
+
+      this.currentSound =
+        sound;
+
+      // -----------------------------------------------------------------------
+      // LIP-SYNC POSITION TRACKING
+      //
+      // Keeps lastPositionSec / lastDurationSec up to date from the
+      // real player status, independent of the finish-detection
+      // listener below, so the word-timing tick loop always has an
+      // accurate read on where playback actually is.
+      // -----------------------------------------------------------------------
+
+      sound.addListener(
+        'playbackStatusUpdate',
+        (status: AudioStatus) => {
+          if (!status.isLoaded) {
+            return;
+          }
+
+          if (typeof (status as any).currentTime === 'number') {
+            this.lastPositionSec = (status as any).currentTime;
+          }
+
+          if (
+            typeof (status as any).duration === 'number' &&
+            (status as any).duration > 0
+          ) {
+            this.lastDurationSec = (status as any).duration;
+          }
+        }
+      );
+
+      // -----------------------------------------------------------------------
+      // PLAYBACK CALLBACK
+      // -----------------------------------------------------------------------
+
+      sound.addListener(
+        'playbackStatusUpdate',
+        (playbackStatus: AudioStatus) => {
+          if (!playbackStatus.isLoaded) {
+  console.error(
+    '[LOLO TTS] Playback error: Audio is not loaded.'
+  );
+
+  return;
+}
+
+          if (
+            playbackStatus.didJustFinish
+          ) {
+            console.log(
+              '[LOLO TTS] Audio finished.'
+            );
+
+            this.isSpeakingActive =
+              false;
+
+            this.stopVisemeAnimation();
+
+            if (
+              this.currentSound ===
+              sound
+            ) {
+              this.currentSound =
+                null;
+            }
+
+            sound.remove();
+
+            if (fileUri) {
+              void FileSystem
+                .deleteAsync(
+                  fileUri,
+                  {
+                    idempotent: true,
+                  }
+                )
+                .catch(() => {});
+            }
+
+            onEnd?.();
+          }
+        }
+      );
+
+      // -----------------------------------------------------------------------
+      // START NATIVE AUDIO
+      // -----------------------------------------------------------------------
+
+      if (
+        requestId !==
+        this.speechRequestId
+      ) {
+        try {
+          sound.remove();
+        } catch {}
+
+        return;
+      }
+
+      console.log(
+        '[LOLO TTS] STARTING NATIVE AUDIO'
+      );
+
+      onStart?.();
+
+      this.startVisemeAnimation(text);
+
+      sound.play();
+
+      console.log(
+        '[LOLO TTS] NATIVE AUDIO PLAYING'
+      );
+    } catch (error: any) {
+      console.error(
+        '[LOLO TTS] ERROR:',
+        error
+      );
+
+      this.isSpeakingActive =
+        false;
+
+      this.stopVisemeAnimation();
+
+      if (this.currentSound) {
+        const sound =
+          this.currentSound;
+
+        this.currentSound =
+          null;
+
+        try {
+          sound.pause();
+        } catch {}
+
+        try {
+          sound.remove();
+        } catch {}
+      }
+
+      if (fileUri) {
+        try {
+          await FileSystem.deleteAsync(
+            fileUri,
+            {
+              idempotent: true,
+            }
+          );
+        } catch {}
+      }
+
+      onError?.(error);
+      onEnd?.();
+    }
+  }
+
+  // ===========================================================================
+  // WEB AUDIO
+  // ===========================================================================
+
+  private async playWebAudio(
+    audioBase64: string,
+    text: string,
+    requestId: number,
+    onStart?: () => void,
+    onEnd?: () => void,
+    playbackInitStartedAt?: number
+  ): Promise<void> {
+    if (
+      typeof window ===
+      'undefined'
+    ) {
+      throw new Error(
+        'Browser window is unavailable.'
+      );
+    }
+
+    console.log(
+      '[LOLO TTS] Preparing browser audio...'
+    );
+
+    // Stop previous browser audio
+    this.stopWebAudio();
+
+    /*
+     * Convert Base64 → binary → Blob.
+     *
+     * Blob URL is more reliable than putting
+     * a large Base64 string directly in src.
+     */
+
+    const binaryString =
+      window.atob(audioBase64);
+
+    const len =
+      binaryString.length;
+
+    const bytes =
+      new Uint8Array(len);
+
+    for (
+      let i = 0;
+      i < len;
+      i++
+    ) {
+      bytes[i] =
+        binaryString.charCodeAt(i);
+    }
+
+    const blob =
+      new Blob(
+        [bytes],
+        {
+          type: 'audio/mpeg',
+        }
+      );
+
+    const audioUrl =
+      URL.createObjectURL(blob);
+
+    const audio =
+      new window.Audio();
+
+    audio.src =
+      audioUrl;
+
+    audio.volume =
+      1.0;
+
+    this.currentWebAudio =
+      audio;
+
+    this.currentWebAudioUrl =
+      audioUrl;
+
+    // -----------------------------------------------------------------------
+    // LIP-SYNC POSITION TRACKING (WEB)
+    // -----------------------------------------------------------------------
+
+    audio.onloadedmetadata = () => {
+      this.lastDurationSec = audio.duration || 0;
+    };
+
+    audio.ontimeupdate = () => {
+      this.lastPositionSec = audio.currentTime || 0;
+
+      if (audio.duration && audio.duration > 0) {
+        this.lastDurationSec = audio.duration;
+      }
+    };
+
+    audio.onplay = () => {
+      if (
+        requestId !==
+        this.speechRequestId
+      ) {
+        return;
+      }
+
+      console.log(
+        '[LOLO TTS] BROWSER AUDIO PLAYING'
+      );
+
+      this.isSpeakingActive =
+        true;
+
+      this.startVisemeAnimation(text);
+
+      onStart?.();
+    };
+
+    audio.onended = () => {
+      console.log(
+        '[LOLO TTS] BROWSER AUDIO FINISHED'
+      );
+
+      this.isSpeakingActive =
+        false;
+
+      this.stopVisemeAnimation();
+
+      if (
+        this.currentWebAudio ===
+        audio
+      ) {
+        this.currentWebAudio =
+          null;
+      }
+
+      if (
+        this.currentWebAudioUrl ===
+        audioUrl
+      ) {
+        this.currentWebAudioUrl =
+          null;
+      }
+
+      URL.revokeObjectURL(
+        audioUrl
+      );
+
+      onEnd?.();
+    };
+
+    audio.onerror = () => {
+      console.error(
+        '[LOLO TTS] BROWSER AUDIO ERROR'
+      );
+
+      this.isSpeakingActive =
+        false;
+
+      this.stopVisemeAnimation();
+
+      if (
+        this.currentWebAudio ===
+        audio
+      ) {
+        this.currentWebAudio =
+          null;
+      }
+
+      if (
+        this.currentWebAudioUrl ===
+        audioUrl
+      ) {
+        this.currentWebAudioUrl =
+          null;
+      }
+
+      URL.revokeObjectURL(
+        audioUrl
+      );
+
+      onEnd?.();
+    };
+
+    console.log(
+      '[LOLO TTS] STARTING BROWSER AUDIO'
+    );
+
+    try {
+      await audio.play();
+      if (playbackInitStartedAt !== undefined) {
+        console.log(
+          `[LATENCY] audio_playback_initialization=${Date.now() - playbackInitStartedAt}ms`
+        );
+        console.log(
+          `[LATENCY] audio_playback_started_since_init=${Date.now() - playbackInitStartedAt}ms`
+        );
+      }
+
+      console.log(
+        '[LOLO TTS] Browser audio.play() succeeded.'
+      );
+    } catch (error: any) {
+      console.error(
+        '[LOLO TTS] Browser audio.play() FAILED:',
+        error
+      );
+
+      this.isSpeakingActive =
+        false;
+
+      this.stopVisemeAnimation();
+
+      this.stopWebAudio();
+
+      /*
+       * Chrome/Edge may block audio if it was
+       * started without a user interaction.
+       */
+
+      if (
+        error?.name ===
+        'NotAllowedError'
+      ) {
+        throw new Error(
+          'Browser blocked audio playback. Click/tap the page first, then try LOLO again.'
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  private stopWebAudio(): void {
+    if (
+      this.currentWebAudio
+    ) {
+      try {
+        this.currentWebAudio.pause();
+      } catch {}
+
+      try {
+        this.currentWebAudio.currentTime =
+          0;
+      } catch {}
+
+      this.currentWebAudio =
+        null;
+    }
+
+    if (
+      this.currentWebAudioUrl
+    ) {
+      try {
+        URL.revokeObjectURL(
+          this.currentWebAudioUrl
+        );
+      } catch {}
+
+      this.currentWebAudioUrl =
+        null;
+    }
+  }
+
+  // ===========================================================================
+  // STOP TTS
+  // ===========================================================================
+
+  public stop(): void {
+    // Invalidate pending TTS
+    this.speechRequestId++;
+
+    void Speech.stop();
+
+    this.isSpeakingActive =
+      false;
+
+    // Stop native audio
+    if (this.currentSound) {
+      const sound =
+        this.currentSound;
+
+      this.currentSound =
+        null;
+
+      try {
+        sound.pause();
+      } catch {}
+
+      sound.remove();
+    }
+
+    // Stop Web audio
+    this.stopWebAudio();
+
+    this.stopVisemeAnimation();
+  }
+
+  public async isSpeaking(): Promise<boolean> {
+    return this.isSpeakingActive;
+  }
+
+  // ===========================================================================
+  // SPEECH TO TEXT
+  // ===========================================================================
+
+  public isSTTAvailable(): boolean {
+    if (this.isWeb) {
+      return !!this.recognition;
+    }
+
+    return true;
+  }
+
+    // ===========================================================================
+  // HANDS-FREE LISTENING
+  // ===========================================================================
+  public async startHandsFree(
+    onTranscript: (text: string) => void,
+    onError?: (e: any) => void,
+    onVolume?: (level: number) => void
+  ): Promise<boolean> {
+    this.stop();            // never listen while speaking
+    this.stopHandsFree();   // close any earlier recorder/timer first
+    const session = ++this.handsFreeSession;
+    this.handsFreeActive = true;
+
+    return this.isWeb
+      ? this.handsFreeWeb(onTranscript, onError, session)
+      : this.handsFreeNative(onTranscript, onError, session, onVolume);
+  }
+
+  public stopHandsFree(): void {
+    const wasListening = this.isListeningActive;
+    this.handsFreeSession++;   // cancels any running or pending recording cycle
+    this.handsFreeActive = false;
+    this.isListeningActive = false;
+
+    if (this.vadTimer) {
+      clearInterval(this.vadTimer);
+      this.vadTimer = null;
+    }
+    if (this.webFinalizeTimer) {
+      clearTimeout(this.webFinalizeTimer);
+      this.webFinalizeTimer = null;
+    }
+
+    if (this.isWeb) {
+      if (wasListening) {
+        console.log('[LOLO STT] Browser hands-free listening stopped.');
+      }
+      try { this.recognition?.stop(); } catch {}
+    } else if (this.handsFreeRecorder) {
+      const r = this.handsFreeRecorder;
+      this.handsFreeRecorder = null;
+      console.log('[LOLO STT] Native recording stopped by caller.');
+      this.handsFreeStopping = Promise.resolve(r.stop()).catch(() => {});
+    }
+  }
+
+  // ---------------- WEB ----------------
+  private async handsFreeWeb(
+    onTranscript: (t: string) => void,
+    onError: ((e: any) => void) | undefined,
+    session: number
+  ): Promise<boolean> {
+    if (!this.recognition) {
+      onError?.(new Error('No SpeechRecognition'));
+      return false;
+    }
+
+    let delivered = false;
+    let finalTranscript = '';
+    let interimTranscript = '';
+    let lastResultAt = 0;
+    const END_SILENCE_MS = 1200;
+
+    const isCurrentSession = () =>
+      this.handsFreeActive && session === this.handsFreeSession;
+
+    const scheduleDelivery = () => {
+      if (this.webFinalizeTimer) {
+        clearTimeout(this.webFinalizeTimer);
+      }
+
+      const delay = Math.max(0, lastResultAt + END_SILENCE_MS - Date.now());
+      this.webFinalizeTimer = setTimeout(() => {
+        this.webFinalizeTimer = null;
+        if (!isCurrentSession() || delivered || !lastResultAt) return;
+
+        if (Date.now() - lastResultAt < END_SILENCE_MS) {
+          scheduleDelivery();
+          return;
+        }
+
+        const transcript = [finalTranscript, interimTranscript]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        if (!transcript) return;
+
+        delivered = true;
+        this.isListeningActive = false;
+        console.log('[LOLO STT] Browser transcription completed; delivering transcript.');
+        this.stopHandsFree();
+        onTranscript(transcript);
+      }, delay);
+    };
+
+    this.recognition.onresult = (event: any) => {
+      if (!isCurrentSession() || delivered) return;
+      interimTranscript = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript.trim();
+        if (!transcript) continue;
+        if (event.results[i].isFinal) {
+          finalTranscript = [finalTranscript, transcript].filter(Boolean).join(' ');
+        } else {
+          interimTranscript = [interimTranscript, transcript].filter(Boolean).join(' ');
+        }
+      }
+
+      if (finalTranscript || interimTranscript) {
+        lastResultAt = Date.now();
+        scheduleDelivery();
+      }
+    };
+
+    this.recognition.onerror = (e: any) => {
+      if (
+        isCurrentSession() &&
+        e.error !== 'no-speech' &&
+        e.error !== 'aborted'
+      ) {
+        this.handsFreeActive = false;
+        this.isListeningActive = false;
+        onError?.(e.error);
+      }
+    };
+
+    this.recognition.onend = () => {
+      if (isCurrentSession() && !delivered) {
+        if (interimTranscript) {
+          finalTranscript = [finalTranscript, interimTranscript]
+            .filter(Boolean)
+            .join(' ');
+          interimTranscript = '';
+        }
+        setTimeout(() => {
+          if (isCurrentSession() && !delivered) {
+            try {
+              this.recognition.start();
+              this.isListeningActive = true;
+              console.log('[LOLO STT] Browser recognition resumed.');
+            } catch (error) {
+              console.warn('[LOLO STT] Browser recognition restart failed:', error);
+            }
+          }
+        }, 150);
+      }
+    };
+
+    try {
+      this.recognition.lang = 'fil-PH';
+      this.recognition.continuous = true;
+      this.recognition.start();
+      this.isListeningActive = true;
+      console.log('[LOLO STT] Browser hands-free listening started.');
+      return true;
+    } catch (e) {
+      onError?.(e);
+      return false;
+    }
+  }
+
+  // ---------------- NATIVE ----------------
+   private async handsFreeNative(
+    onTranscript: (t: string) => void,
+    onError: ((e: any) => void) | undefined,
+    session: number,
+    onVolume?: (level: number) => void
+  ): Promise<boolean> {
+    const perm = await requestRecordingPermissionsAsync();
+    if (!perm.granted) {
+      onError?.(new Error('Mic permission denied'));
+      return false;
+    }
+
+    await this.handsFreeStopping; // let the previous recorder finish closing
+    if (session !== this.handsFreeSession) return false;
+
+    await setAudioModeAsync({
+      allowsRecording: true,
+      playsInSilentMode: true,
+    });
+    this.nativePlaybackModeConfigured = false;
+    if (session !== this.handsFreeSession) return false;
+
+    this.isListeningActive = true;
+
+    const MIN_VOICED_MS    = 350;
+    const SILENCE_END_MS   = 1200;
+    const IDLE_RESTART_MS  = 12000;
+    const POLL_MS          = 60;
+    const WARMUP_MS        = 400;
+    const MARGIN_DB        = 12;
+
+    const cycle = async () => {
+      if (!this.handsFreeActive || session !== this.handsFreeSession) return;
+
+      try {
+        const options = {
+          ...RecordingPresets.HIGH_QUALITY,
+          isMeteringEnabled: true,
+        } as any;
+
+        const rec = new NativeAudioRecorder(options);
+        await rec.prepareToRecordAsync(options);
+
+        // stopHandsFree()/startHandsFree() may have run while we were preparing
+        if (!this.handsFreeActive || session !== this.handsFreeSession) return;
+
+        rec.record();
+        this.handsFreeRecorder = rec;
+        console.log('[LOLO STT] Native recording started.');
+
+        const startedAt = Date.now();
+        let floorDb: number | null = null;
+        let voicedMs = 0;
+        let speechDetected = false;
+        let lastVoiceAt = startedAt;
+        let lastTickAt = startedAt;
+        let lastLogAt = startedAt;
+        let finished = false;
+        let sub: any = null;
+        let timer: any = null;
+
+        const cleanup = () => {
+          if (timer) {
+            clearInterval(timer);
+            if (this.vadTimer === timer) this.vadTimer = null;
+            timer = null;
+          }
+          try { sub?.remove(); } catch {}
+          sub = null;
+        };
+
+        const finish = async (fromIdle: boolean) => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          onVolume?.(0);
+          if (this.handsFreeRecorder === rec) this.handsFreeRecorder = null;
+
+          try { await rec.stop(); } catch {}
+
+          if (session !== this.handsFreeSession || !this.handsFreeActive) return;
+          if (fromIdle) {
+            console.log('[LOLO STT] No speech detected; restarting microphone capture.');
+            void cycle();
+            return;
+          }
+
+          try {
+            const uri: string | null = (rec as any).uri ?? null;
+            console.log('[LOLO STT] Native recording stopped; submitting utterance.');
+            if (!uri) throw new Error('No recording URI after stop');
+
+            const b64 = await FileSystem.readAsStringAsync(uri, {
+              encoding: FileSystem.EncodingType.Base64,
+            });
+
+            const transcriptionStartedAt = Date.now();
+            let sttResponse: Response;
+            try {
+              sttResponse = await fetch(`${API_BASE_URL}/api/lolo/speech/stt`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ audio: b64, mimeType: 'audio/m4a', language: 'auto' }),
+              });
+            } catch (netErr) {
+              throw new Error(`Network error reaching STT endpoint: ${netErr instanceof Error ? netErr.message : String(netErr)}`);
+            }
+
+            let res: any;
+            try {
+              res = await sttResponse.json();
+            } catch {
+              throw new Error(`STT HTTP ${sttResponse.status} — response was not JSON`);
+            }
+
+            if (!sttResponse.ok) {
+              throw new Error(`STT HTTP ${sttResponse.status}: ${res?.error || res?.message || 'unknown'}`);
+            }
+
+            // cancelled while waiting for STT (user typed, muted, etc.)
+            if (session !== this.handsFreeSession) return;
+
+            console.log(
+              `[LOLO STT] Transcription completed in ${Date.now() - transcriptionStartedAt}ms; success=${Boolean(res.success)}.`
+            );
+
+            const text = (res.text || '').trim();
+            if (res.success && text) {
+              this.handsFreeActive   = false;
+              this.isListeningActive = false;
+              onTranscript(text);
+            } else if (res.error === 'quota_exceeded') {
+              this.handsFreeActive   = false;
+              this.isListeningActive = false;
+              onError?.(new Error('quota_exceeded'));
+            } else {
+              void cycle();
+            }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            console.warn('[LOLO STT] STT error:', msg);
+            if (session === this.handsFreeSession) {
+              this.handsFreeActive = false;
+              this.isListeningActive = false;
+            }
+            onError?.(e instanceof Error ? e : new Error(msg));
+          }
+        };
+
+        const tick = (db: number | null) => {
+          if (finished) return;
+          if (!this.handsFreeActive || session !== this.handsFreeSession) {
+            finished = true;
+            cleanup();
+            onVolume?.(0);
+            return;
+          }
+
+          // Send the real microphone level to the voice visualizer.
+          // expo-audio metering is in dB; normalize it to the 0..1 range.
+          const micLevel =
+            db === null || db <= -55
+              ? 0
+              : Math.max(0, Math.min(1, (db + 60) / 60));
+          onVolume?.(micLevel);
+
+          const now = Date.now();
+          const dt = Math.min(now - lastTickAt, 250);
+          lastTickAt = now;
+          const elapsed = now - startedAt;
+          let voiceActive = false;
+
+          if (db !== null && db > -155) {
+            // noise floor: drops to new lows instantly, creeps up slowly (~1.7 dB/s)
+            floorDb =
+              floorDb === null ? db : db < floorDb ? db : floorDb + dt * 0.0017;
+            const threshold = Math.max(floorDb + MARGIN_DB, -42);
+
+            if (elapsed >= WARMUP_MS && db > threshold) {
+              voiceActive = true;
+              voicedMs += dt;
+              lastVoiceAt = now;
+              if (voicedMs >= MIN_VOICED_MS) speechDetected = true;
+            }
+
+            if (now - lastLogAt > 1000) {
+              lastLogAt = now;
+              console.log(
+                `[LOLO VAD] db=${db.toFixed(0)} floor=${floorDb.toFixed(0)} thr=${threshold.toFixed(0)} speech=${speechDetected}`
+              );
+            }
+          }
+
+          if (!speechDetected && !voiceActive) {
+            voicedMs = Math.max(0, voicedMs - dt * 2);
+          }
+
+          if (speechDetected && now - lastVoiceAt > SILENCE_END_MS) {
+            console.log(
+              `[LOLO VAD] End of speech detected after ${SILENCE_END_MS}ms of silence.`
+            );
+            void finish(false);
+          } else if (!speechDetected && elapsed > IDLE_RESTART_MS) {
+            void finish(true);
+          }
+        };
+
+        // Event-based metering (when the platform provides it)
+        sub = rec.addListener('recordingStatusUpdate', (status: any) => {
+          tick(typeof status?.metering === 'number' ? status.metering : null);
+        });
+
+        // Polling fallback
+        timer = setInterval(() => {
+          const status = (rec as any).getStatus?.() ?? {};
+          const db: number | null =
+            typeof status.metering === 'number' ? status.metering :
+            typeof (rec as any).metering === 'number' ? (rec as any).metering : null;
+          tick(db);
+        }, POLL_MS);
+        this.vadTimer = timer;
+      } catch (e) {
+        console.warn('[LOLO STT] cycle error:', e instanceof Error ? e.message : String(e));
+        onError?.(e instanceof Error ? e : new Error(String(e)));
+        this.isListeningActive = false;
+      }
+    };
+
+    void cycle();
+    return true;
+  }
+
+  // ===========================================================================
+  // START LISTENING
+  // ===========================================================================
+
+  public async startListening(
+    onResult: (
+      text: string,
+      isFinal: boolean
+    ) => void,
+    onError?: (
+      error: any
+    ) => void,
+    onEnd?: () => void
+  ): Promise<boolean> {
+    // Stop LOLO talking
+    this.stopHandsFree();
+    this.stop();
+
+    // -------------------------------------------------------------------------
+    // NATIVE MOBILE
+    // -------------------------------------------------------------------------
+
+    if (!this.isWeb) {
+      try {
+        const permission =
+          await requestRecordingPermissionsAsync();
+
+        if (!permission.granted) {
+          onError?.(
+            new Error(
+              'Kailangan ng pahintulot sa mikropono upang makapagsalita.'
+            )
+          );
+
+          return false;
+        }
+
+        await setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+        });
+        this.nativePlaybackModeConfigured = false;
+
+        if (this.nativeRecording) {
+          try {
+            await this.nativeRecording.stop();
+          } catch {}
+
+          this.nativeRecording =
+            null;
+        }
+
+        const recording =
+          new NativeAudioRecorder(RecordingPresets.HIGH_QUALITY);
+
+        await recording
+          .prepareToRecordAsync();
+
+        recording.record();
+
+        this.nativeRecording =
+          recording;
+
+        this.nativeRecordingCallback =
+          onResult;
+
+        this.nativeErrorCallback =
+          onError || null;
+
+        this.nativeEndCallback =
+          onEnd || null;
+
+        this.isListeningActive =
+          true;
+
+        console.log(
+          '[LOLO STT] Recording started.'
+        );
+
+        return true;
+      } catch (error: any) {
+        console.error(
+          '[LOLO STT] Recording error:',
+          error
+        );
+
+        this.isListeningActive =
+          false;
+
+        onError?.(error);
+
+        return false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // WEB
+    // -------------------------------------------------------------------------
+
+    if (!this.recognition) {
+      onError?.(
+        new Error(
+          'Speech recognition is not available on this browser.'
+        )
+      );
+
+      return false;
+    }
+
+    try {
+      try {
+        this.recognition.stop();
+      } catch {}
+
+      this.recognition.continuous = false;
+      this.recognition.onresult =
+        (event: any) => {
+          let interimTranscript =
+            '';
+
+          let finalTranscript =
+            '';
+
+          for (
+            let i =
+              event.resultIndex;
+            i <
+              event.results.length;
+            i++
+          ) {
+            const transcript =
+              event.results[i][0]
+                .transcript;
+
+            if (
+              event.results[i]
+                .isFinal
+            ) {
+              finalTranscript +=
+                transcript;
+            } else {
+              interimTranscript +=
+                transcript;
+            }
+          }
+
+          if (finalTranscript) {
+            onResult(
+              finalTranscript,
+              true
+            );
+          } else if (
+            interimTranscript
+          ) {
+            onResult(
+              interimTranscript,
+              false
+            );
+          }
+        };
+
+      this.recognition.onerror =
+        (event: any) => {
+          console.error(
+            '[LOLO STT] Browser error:',
+            event.error
+          );
+
+          this.isListeningActive =
+            false;
+
+          onError?.(
+            event.error
+          );
+        };
+
+      this.recognition.onend =
+        () => {
+          this.isListeningActive =
+            false;
+
+          onEnd?.();
+        };
+
+      this.recognition.lang =
+        'fil-PH';
+
+      this.recognition.start();
+
+      this.isListeningActive =
+        true;
+
+      console.log(
+        '[LOLO STT] Browser listening.'
+      );
+
+      return true;
+    } catch (error: any) {
+      console.error(
+        '[LOLO STT] Browser start error:',
+        error
+      );
+
+      this.isListeningActive =
+        false;
+
+      onError?.(error);
+
+      return false;
+    }
+  }
+
+  // ===========================================================================
+  // STOP LISTENING
+  // ===========================================================================
+
+  public async stopListening(): Promise<void> {
+    // -------------------------------------------------------------------------
+    // NATIVE MOBILE
+    // -------------------------------------------------------------------------
+
+    if (
+      !this.isWeb &&
+      this.nativeRecording
+    ) {
+      const recording =
+        this.nativeRecording;
+
+      this.nativeRecording =
+        null;
+
+      this.isListeningActive =
+        false;
+
+      try {
+        await recording.stop();
+
+        const uri =
+          recording.uri;
+
+        if (!uri) {
+          throw new Error(
+            'Could not get recording URI.'
+          );
+        }
+
+        console.log(
+          '[LOLO STT] Recording saved:',
+          uri
+        );
+
+        const base64Audio =
+          await FileSystem
+            .readAsStringAsync(
+              uri,
+              {
+                encoding:
+                  FileSystem.EncodingType
+                    .Base64,
+              }
+            );
+
+        if (!base64Audio) {
+          throw new Error(
+            'Recording was empty.'
+          );
+        }
+
+        const sttResult =
+          await sendLoloAudioSTT({
+            audio: base64Audio,
+            mimeType:
+              'audio/m4a',
+            language:
+              'auto',
+          });
+
+        if (
+          sttResult.success &&
+          sttResult.text
+        ) {
+          this.nativeRecordingCallback?.(
+            sttResult.text,
+            true
+          );
+        } else {
+          this.nativeErrorCallback?.(
+            new Error(
+              'Hindi naintindihan ang boses.'
+            )
+          );
+        }
+      } catch (error: any) {
+        console.error(
+          '[LOLO STT] Processing error:',
+          error
+        );
+
+        this.nativeErrorCallback?.(
+          error
+        );
+      } finally {
+        this.nativeEndCallback?.();
+
+        this.nativeRecordingCallback =
+          null;
+
+        this.nativeErrorCallback =
+          null;
+
+        this.nativeEndCallback =
+          null;
+
+        try {
+          await setAudioModeAsync({
+            allowsRecording: false,
+            playsInSilentMode: true,
+          });
+          this.nativePlaybackModeConfigured = true;
+        } catch {}
+      }
+
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // WEB
+    // -------------------------------------------------------------------------
+
+    if (
+      this.recognition &&
+      this.isListeningActive
+    ) {
+      try {
+        this.recognition.stop();
+      } catch {}
+
+      this.isListeningActive =
+        false;
+    }
+  }
+
+  // ===========================================================================
+  // LISTENING STATE
+  // ===========================================================================
+
+  public isListening(): boolean {
+    return this.isListeningActive;
+  }
+}
+
+// ===========================================================================
+// SINGLETON
+// ===========================================================================
+
+export const speechEngine =
+  new SpeechEngine();
