@@ -1,7 +1,7 @@
 /**
  * hooks/useLolo.ts
  * ─────────────────────────────────────────────────────────────────────────────
- * Central state hook for the LOLO AUREA AI Companion.
+ * Central state hook for the Lolo Pat AI Companion.
  *
  * Responsibilities:
  *   - Manages the full conversation message list
@@ -22,7 +22,6 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { router } from 'expo-router';
 import { sendLoloMessage, checkLoloHealth, API_BASE_URL } from '../services/loloApi';
 import type { Message, Emotion } from '../types/lolo';
 
@@ -88,7 +87,7 @@ export interface UseLoloReturn {
   aiMode: string;
 
   /**
-   * Send a message to LOLO AUREA.
+   * Send a message to Lolo Pat.
    * Adds the user message and LOLO reply to `messages`.
    * @returns The AI response, or null on error.
    */
@@ -101,7 +100,6 @@ export interface UseLoloReturn {
   clearConversation: () => void;
 
   /** Phase 6: Navigate to the memory manager screen. */
-  openMemories: () => void;
 }
 
 
@@ -316,12 +314,6 @@ export function useLolo({
     AsyncStorage.removeItem(storageKey).catch(() => undefined);
   }, [storageKey]);
 
-  // ── Open Memories Screen ──────────────────────────────────────────────────
-
-  const openMemories = useCallback(() => {
-    router.push('/memories');
-  }, []);
-
   return {
     messages,
     isLoading,
@@ -335,6 +327,5 @@ export function useLolo({
     sendMessage,
     checkConnection,
     clearConversation,
-    openMemories,   // Phase 6
   };
 }

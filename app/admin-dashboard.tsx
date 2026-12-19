@@ -30,6 +30,8 @@ import Toast from '../components/Toast';
 import Constants from 'expo-constants';
 import paterosBoundary from '../constants/pateros-boundary.json';
 import { SENIOR_CATEGORIES, SENIOR_ILLNESSES } from '../data/seniorCategories';
+import { fetchUnreadCount } from '../services/chatApi';
+import { API_BASE_URL } from '../services/loloApi';
 
 // ---------------------------------------------------------------------------
 // Design tokens
@@ -147,7 +149,9 @@ const PENDING_SERVICE_ROUTES: Record<string, string> = {
 };
 
 const MED_ACTIONS: Action[] = [
+  { icon: 'document-text', label: 'Records', desc: 'View records for your assigned health center', route: '/admin-records' },
   { icon: 'calendar', label: 'Appointments',    desc: 'Manage health appointments', route: '/admin-checkup-appointments' },
+  { icon: 'chatbox-ellipses', label: 'Checkup Feedback', desc: 'Review feedback for your appointments', route: '/admin-checkup-feedback' },
   { icon: 'warning', label: 'Emergency reports', desc: 'Review alerts and update case referrals', route: '/osca-emergency' },
 ];
 
@@ -299,27 +303,7 @@ function normalizeBarangay(address?: string): string | null {
 // ---------------------------------------------------------------------------
 // API helpers
 // ---------------------------------------------------------------------------
-function getBaseUrl() {
-  const hostUri =
-    Constants.expoConfig?.hostUri ||
-    (Constants as any).manifest2?.extra?.expoClient?.hostUri || '';
-  const lanHost = hostUri.split(':')[0];
-  const hasLan = /^\d{1,3}(\.\d{1,3}){3}$/.test(lanHost);
-  const env = process.env.EXPO_PUBLIC_API_URL?.trim();
-  if (env) {
-    if (env.includes('localhost') || env.includes('127.0.0.1')) {
-      if (!__DEV__) return 'https://aurea-advanced-unified-records-and.onrender.com';
-      if (hasLan) return env.replace('localhost', lanHost).replace('127.0.0.1', lanHost);
-      if (Platform.OS === 'android') return env.replace('localhost', '10.0.2.2').replace('127.0.0.1', '10.0.2.2');
-    }
-    return env;
-  }
-  if (hasLan) return `http://${lanHost}:5000`;
-  if (Platform.OS === 'android') return 'http://10.0.2.2:5000';
-  return 'http://localhost:5000';
-}
-
-const API = getBaseUrl();
+const API = API_BASE_URL;
 
 async function fetchUsers(token?: string): Promise<any[]> {
   const res = await fetch(`${API}/api/admin/users`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
@@ -986,6 +970,7 @@ export default function AdminDashboard() {
   const [emergencyAlertsLoaded, setEmergencyAlertsLoaded] = useState(false);
   const [emergencyAlertError, setEmergencyAlertError] = useState('');
   const [refreshing, setRefreshing]     = useState(false);
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
   const [psaPopulation, setPsaPopulation] = useState<PsaPopulation | null>(null);
   const [psaError, setPsaError] = useState('');
   const [lastSynced, setLastSynced]     = useState<Date | null>(null);
@@ -1011,8 +996,24 @@ export default function AdminDashboard() {
   const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') =>
     setToast({ visible: true, message, type }), []);
 
+  useEffect(() => {
+    if (isSuperAdmin || !sessionToken) {
+      setChatUnreadCount(0);
+      return;
+    }
+    let active = true;
+    const refreshUnread = () => {
+      void fetchUnreadCount(sessionToken).then((count) => {
+        if (active) setChatUnreadCount(count);
+      });
+    };
+    refreshUnread();
+    const timer = setInterval(refreshUnread, 15000);
+    return () => { active = false; clearInterval(timer); };
+  }, [isSuperAdmin, sessionToken]);
+
   const refreshEmergencyAlerts = useCallback(async (signal: AbortSignal) => {
-    if (!['osca admin', 'med admin'].includes(user?.role?.trim().toLowerCase() || '') || !user?.token) return;
+    if (!['osca admin', 'med admin', 'health center'].includes(user?.role?.trim().toLowerCase() || '') || !user?.token) return;
     try {
       const reports = await fetchEmergencyAlerts(user.token, signal);
       if (!signal.aborted) {
@@ -1029,7 +1030,7 @@ export default function AdminDashboard() {
   }, [user]);
 
   useFocusEffect(useCallback(() => {
-    if (!['osca admin', 'med admin'].includes(user?.role?.trim().toLowerCase() || '') || !user?.token) return;
+    if (!['osca admin', 'med admin', 'health center'].includes(user?.role?.trim().toLowerCase() || '') || !user?.token) return;
     const controller = new AbortController();
     void refreshEmergencyAlerts(controller.signal);
     return () => controller.abort();
@@ -1424,7 +1425,12 @@ export default function AdminDashboard() {
                 accessibilityRole="button"
                 accessibilityLabel="Open live chat"
               >
-                <Ionicons name="chatbubbles-outline" size={19} color={C.white} />
+                <View style={s.chatActionIcon}>
+                  <Ionicons name="chatbubbles-outline" size={19} color={C.white} />
+                  {chatUnreadCount > 0 && <View style={s.chatUnreadBadge}>
+                    <Text style={s.chatUnreadBadgeText}>{chatUnreadCount > 99 ? '99+' : chatUnreadCount}</Text>
+                  </View>}
+                </View>
               </Pressable>
             )}
             <Pressable
@@ -1481,6 +1487,14 @@ export default function AdminDashboard() {
                   {user?.firstName} {user?.lastName}
                 </Text>
                 <Text style={s.bannerEmail} numberOfLines={1}>{user?.email}</Text>
+                {(role === 'med admin' || role === 'health center') && (
+                  <View style={s.bannerHealthCenter}>
+                    <Ionicons name="business-outline" size={14} color={C.primaryBright} />
+                    <Text style={s.bannerHealthCenterText} numberOfLines={1}>
+                      Assigned health center: {user?.healthCenter || 'Not assigned'}
+                    </Text>
+                  </View>
+                )}
                 <Text style={s.bannerDate} numberOfLines={1}>{getTodayLabel()}</Text>
               </View>
               <View style={s.bannerArt}>
@@ -1491,7 +1505,7 @@ export default function AdminDashboard() {
           </LinearGradient>
         </View>
 
-        {(role === 'osca admin' || role === 'med admin') && (
+        {(['osca admin', 'med admin', 'health center'].includes(role)) && (
           <View style={[s.urgentEmergencyCard, emergencyAlerts.length > 0 && s.urgentEmergencyCardActive]}>
             <View style={s.urgentEmergencyHeader}>
               <View style={[s.urgentEmergencyIcon, emergencyAlerts.length === 0 && s.urgentEmergencyIconQuiet]}>
@@ -1563,7 +1577,7 @@ export default function AdminDashboard() {
               </Text>
               <Ionicons name="arrow-forward" size={17} color={C.white} />
             </Pressable>
-            {emergencyAlertError && (
+            {Boolean(emergencyAlertError) && (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
@@ -2392,6 +2406,9 @@ const createStyles = (C: typeof darkColors, dark: boolean) => StyleSheet.create(
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.16)',
     alignItems: 'center', justifyContent: 'center',
   },
+  chatActionIcon: { position: 'relative' },
+  chatUnreadBadge: { position: 'absolute', top: -12, right: -16, minWidth: 18, height: 18, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center', borderRadius: 9, backgroundColor: '#C62828', borderWidth: 1, borderColor: '#FFFFFF' },
+  chatUnreadBadgeText: { color: '#FFFFFF', fontSize: 9, fontWeight: '800', lineHeight: 13 },
   superWelcome: {
     borderRadius: 0, padding: 18, marginBottom: 0,
     overflow: 'hidden', backgroundColor: C.primaryDark,
@@ -2513,6 +2530,8 @@ const createStyles = (C: typeof darkColors, dark: boolean) => StyleSheet.create(
   bannerGreeting: { fontFamily: 'InterBody', fontSize: 14, color: 'rgba(255,255,255,0.78)' },
   bannerName:  { fontFamily: 'FraunTitle', fontSize: 28, color: C.white, lineHeight: 33, marginTop: 2, letterSpacing: -0.3 },
   bannerEmail: { fontFamily: 'InterBody', fontSize: 12.5, color: 'rgba(255,255,255,0.68)', marginTop: 4 },
+  bannerHealthCenter: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 6, maxWidth: '100%' },
+  bannerHealthCenterText: { flexShrink: 1, fontFamily: 'InterBody', fontWeight: '600', fontSize: 13, color: C.white },
   bannerDate:  { fontFamily: 'InterBody', fontWeight: '600', fontSize: 13, color: C.primaryBright, marginTop: 6 },
   bannerStats: { flexDirection: 'row', gap: sp(2), marginTop: sp(5) },
   bannerStat: {

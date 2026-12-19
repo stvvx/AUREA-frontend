@@ -18,7 +18,7 @@ type RegisterPayload = {
 
 type LoginPayload = {
   email: string;
-  password: string;
+  password?: string;
 };
 
 const FACE_VERIFICATION_EXEMPT_ROLES = new Set([
@@ -106,8 +106,12 @@ export async function registerUser(payload: RegisterPayload): Promise<{ message:
   return request('/api/auth/register', payload);
 }
 
-export async function loginUser(payload: LoginPayload): Promise<{ message: string; user: { id: number; firstName: string; middleName?: string; lastName: string; dob?: string; placeOfBirth?: string; gender?: string; civilStatus?: string; contact?: string; address?: string; email: string; avatarUrl?: string | null; profilePhoto?: string | null; hasBirthCertificate?: boolean; oscaIdNumber?: string; role?: string; requiresFaceVerification?: boolean; faceEnrollmentToken?: string; children?: ChildProfile[]; token?: string; tokenExpiresAt?: string } }> {
+export async function loginUser(payload: LoginPayload): Promise<{ message: string; requiresAccountSetup?: boolean; user?: { id: number; firstName: string; middleName?: string; lastName: string; dob?: string; placeOfBirth?: string; gender?: string; civilStatus?: string; contact?: string; address?: string; email: string; avatarUrl?: string | null; profilePhoto?: string | null; hasBirthCertificate?: boolean; oscaIdNumber?: string; role?: string; medicalDesignation?: string | null; healthCenter?: string | null; healthCenterId?: string | null; requiresFaceVerification?: boolean; faceEnrollmentToken?: string; children?: ChildProfile[]; token?: string; tokenExpiresAt?: string } }> {
   return request('/api/auth/login', payload);
+}
+
+export async function completeAdminCreatedAccountSetup(payload: { token: string; password: string }): Promise<{ message: string }> {
+  return request('/api/auth/account-setup/complete', payload);
 }
 
 export type UserProfile = {
@@ -143,6 +147,9 @@ export type UserProfile = {
   monthlyIncome?: number | string | null;
   category?: string;
   illness?: string | null;
+  medicalDesignation?: string | null;
+  healthCenter?: string | null;
+  healthCenterId?: string | null;
 };
 
 export async function getUser(userId: number, token: string): Promise<{ user: UserProfile }> {
@@ -203,6 +210,48 @@ export async function deleteBirthCertificate(userId: number, token: string): Pro
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data?.message || 'Failed to delete birth certificate.');
   return data as { message: string; birthcert: null };
+}
+
+export type SupportingDocument = {
+  id: string;
+  documentType: string;
+  imageUrl: string;
+  createdAt?: string | null;
+};
+
+export async function getSupportingDocuments(userId: number, token: string): Promise<SupportingDocument[]> {
+  const response = await fetch(`${API_BASE_URL}/api/user/${userId}/supporting-documents`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || 'Could not load supporting documents.');
+  return Array.isArray(data.documents) ? data.documents : [];
+}
+
+export async function uploadSupportingDocument(
+  userId: number,
+  token: string,
+  documentType: string,
+  image: string,
+  mimeType: string,
+): Promise<SupportingDocument> {
+  const response = await fetch(`${API_BASE_URL}/api/user/${userId}/supporting-documents`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ documentType, image, mimeType }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || 'Could not save supporting document.');
+  return data.document as SupportingDocument;
+}
+
+export async function deleteSupportingDocument(userId: number, token: string, documentId: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/user/${userId}/supporting-documents/${encodeURIComponent(documentId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || 'Could not remove supporting document.');
 }
 
 export async function updateUser(

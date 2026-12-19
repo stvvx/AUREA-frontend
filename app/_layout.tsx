@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Appearance, LogBox, Modal, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Appearance, LogBox, Modal, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Stack, useGlobalSearchParams, usePathname, useRouter } from 'expo-router';
 import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native';
 import * as SplashScreen from 'expo-splash-screen';
@@ -19,6 +19,7 @@ import {
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ColorSchemeOverrideProvider, SettingsProvider, useSettings } from '../context/SettingsContext';
 import { DARK_SURFACES } from '../lib/appTheme';
+import { Text } from '../components/AppText';
 import AdminSidebar from '../components/AdminSidebar';
 import { preloadBlenderElder3D } from '../components/assistant/BlenderElder3D';
 
@@ -52,7 +53,6 @@ export const unstable_settings = {
 };
 
 export default function RootLayout() {
-  const [modelPreloaded, setModelPreloaded] = useState(false);
   const [fontsLoaded] = useFonts({
     InterBody: Poppins_400Regular,
     FraunTitle: Poppins_600SemiBold,
@@ -63,32 +63,20 @@ export default function RootLayout() {
   });
 
   useEffect(() => {
-    let cancelled = false;
-
-    void preloadBlenderElder3D()
-      .catch((error: unknown) => {
-        console.error('[APP] Failed to preload the Lolo 3D model:', error);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setModelPreloaded(true);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
+    void preloadBlenderElder3D().catch((error: unknown) => {
+      console.error('[APP] Failed to preload the Lolo 3D model:', error);
+    });
   }, []);
 
   useEffect(() => {
-    if (fontsLoaded && modelPreloaded) {
+    if (fontsLoaded) {
       void SplashScreen.hideAsync().catch((error: unknown) => {
         console.error('[APP] Could not hide the splash screen:', error);
       });
     }
-  }, [fontsLoaded, modelPreloaded]);
+  }, [fontsLoaded]);
 
-  if (!fontsLoaded || !modelPreloaded) {
+  if (!fontsLoaded) {
     return null;
   }
 
@@ -104,23 +92,18 @@ export default function RootLayout() {
 }
 
 function StaffAppearanceGate({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
-  const pathname = usePathname();
-  const staffRole = user?.role?.trim().toLowerCase();
-  const forceLight = staffRole === 'osca admin' || staffRole === 'super admin' || staffRole === 'med admin'
-    || pathname === '/login';
   const { theme, colorScheme } = useSettings();
 
   useEffect(() => {
     if (Platform.OS === 'web') {
-      if (typeof document !== 'undefined') document.documentElement.style.colorScheme = forceLight ? 'light' : colorScheme;
+      if (typeof document !== 'undefined') document.documentElement.style.colorScheme = colorScheme;
       return;
     }
-    Appearance.setColorScheme(forceLight ? 'light' : theme === 'system' ? 'unspecified' : theme);
-  }, [forceLight, theme, colorScheme]);
+    Appearance.setColorScheme(theme === 'system' ? 'unspecified' : theme);
+  }, [theme, colorScheme]);
 
   return (
-    <ColorSchemeOverrideProvider colorScheme={forceLight ? 'light' : null}>
+    <ColorSchemeOverrideProvider colorScheme={null}>
       {children}
     </ColorSchemeOverrideProvider>
   );
@@ -223,6 +206,7 @@ function AppNavigator() {
     '/admin-benefits': 'birthday',
     '/admin-physical-id': 'physical',
     '/chat': 'chat',
+    '/settings': 'settings',
     '/admin-management': 'users',
     '/osca-feedback': 'feedback',
   };
@@ -268,10 +252,15 @@ function AppNavigator() {
               <View style={styles.mobileHeaderSpacer} />
             </View>
           )}
-          <Stack>
+          <Stack screenOptions={{
+            contentStyle: {
+              backgroundColor: colorScheme === 'dark' ? DARK_SURFACES.bg : DefaultTheme.colors.background,
+            },
+          }}>
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
             <Stack.Screen name="assistant" options={{ headerShown: false }} />
             <Stack.Screen name="login" options={{ headerShown: false }} />
+            <Stack.Screen name="account-setup" options={{ headerShown: false }} />
             <Stack.Screen name="face-verification" options={{ headerShown: false }} />
             <Stack.Screen name="register" options={{ headerShown: false }} />
             <Stack.Screen name="profile" options={{ headerShown: false }} />

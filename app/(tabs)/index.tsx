@@ -25,6 +25,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useAuth } from '../../context/AuthContext';
+import { useTranslation } from '../../lib/localization';
 import { getProfileCompletion } from '../../lib/profileCompletion';
 import { getUser } from '../../lib/authApi';
 import Toast from '../../components/Toast';
@@ -205,6 +206,7 @@ function SectionHeader({
 
 export default function DashboardScreen() {
   const { C, s, dark } = useScreenTheme();
+  const t = useTranslation();
   const router = useRouter();
   const { user, logout } = useAuth();
   const { width } = useWindowDimensions();
@@ -879,7 +881,7 @@ export default function DashboardScreen() {
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={[s.aiTitle, s.forumTitle]}>Community Forum</Text>
-                <Text style={[s.aiDesc, s.forumDescription]}>Magtanong, magbahagi, at makipag-usap sa kapwa residente.</Text>
+                <Text style={[s.aiDesc, s.forumDescription]}>Ask questions, share ideas, and connect with fellow residents.</Text>
               </View>
               <View style={[s.aiArrow, s.forumAccent]}>
                 <Ionicons name="arrow-forward" size={18} color={C.white} />
@@ -916,7 +918,7 @@ export default function DashboardScreen() {
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={s.aiTitle}>Lolo Pat AI</Text>
-                      <Text style={s.aiDesc}>Ask about benefits and services. Get help in simple words.</Text>
+                      <Text style={s.aiDesc}>{t('Ask about benefits and services. Get help in simple words.')}</Text>
                     </View>
                     <View style={s.aiArrow}>
                       <Ionicons name="arrow-forward" size={18} color={C.white} />

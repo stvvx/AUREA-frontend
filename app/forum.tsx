@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { Text, TextInput } from '../components/AppText';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -6,6 +6,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useAuth } from '../context/AuthContext';
 import { API_BASE_URL } from '../services/loloApi';
+import { maskBadWords } from '../lib/textModeration';
+import { useSettings } from '../context/SettingsContext';
+import { useTranslation } from '../lib/localization';
 
 const AVATAR_COLORS = ['#1F5C3E', '#7E5417', '#2F6F8F', '#8A4B6B', '#5B6B2E'];
 const MAX_POST = 500;
@@ -20,18 +23,18 @@ const memberName = (relation: any, fallback = 'AUREA member') => {
     .join(' ') || fallback;
 };
 
-const timeAgo = (iso?: string) => {
+const timeAgo = (iso: string | undefined, language: 'english' | 'filipino', t: (text: string) => string) => {
   if (!iso) return '';
   const date = new Date(iso);
   if (isNaN(date.getTime())) return iso;
   const mins = Math.floor((Date.now() - date.getTime()) / 60000);
-  if (mins < 1) return 'Just now';
-  if (mins < 60) return `${mins} min ago`;
+  if (mins < 1) return t('Just now');
+  if (mins < 60) return `${mins} ${t(mins === 1 ? 'minute ago' : 'minutes ago')}`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} hr${hrs > 1 ? 's' : ''} ago`;
+  if (hrs < 24) return `${hrs} ${t(hrs === 1 ? 'hour ago' : 'hours ago')}`;
   const days = Math.floor(hrs / 24);
-  if (days < 7) return `${days} day${days > 1 ? 's' : ''} ago`;
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  if (days < 7) return `${days} ${t(days === 1 ? 'day ago' : 'days ago')}`;
+  return date.toLocaleDateString(language === 'filipino' ? 'fil-PH' : 'en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 };
 
 function Avatar({ name, size = 42 }: { name?: string; size?: number }) {
@@ -44,6 +47,8 @@ function Avatar({ name, size = 42 }: { name?: string; size?: number }) {
 
 export default function ForumScreen() {
   const { user } = useAuth();
+  const { language } = useSettings();
+  const t = useTranslation();
   const router = useRouter();
   const [posts, setPosts] = useState<any[]>([]);
   const [body, setBody] = useState('');
@@ -56,13 +61,15 @@ export default function ForumScreen() {
   const [editingComment, setEditingComment] = useState<string | null>(null);
   const [editBody, setEditBody] = useState('');
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+  const [pendingCommentIds, setPendingCommentIds] = useState<Set<string>>(() => new Set());
+  const pendingCommentIdsRef = useRef<Set<string>>(new Set());
   const [openComments, setOpenComments] = useState<Record<string, boolean>>({});
 
   const token = user?.token;
   const load = useCallback(async () => {
     if (!token) {
       setPosts([]);
-      setMessage('Mag-log in para makita at makasali sa Community Forum.');
+      setMessage('Log in to view and join the Community Forum.');
       setLoading(false);
       return;
     }
@@ -97,7 +104,7 @@ export default function ForumScreen() {
       const response = await fetch(`${API_BASE_URL}/api/community/posts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
-        body: JSON.stringify({ body }),
+        body: JSON.stringify({ body: maskBadWords(body.trim()) }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message || 'Could not publish your post.');
@@ -112,7 +119,7 @@ export default function ForumScreen() {
     if (!user?.token) return;
     const response = await fetch(`${API_BASE_URL}/api/community/posts/${postId}`, {
       method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
-      ...(body ? { body: JSON.stringify({ body }) } : {}),
+      ...(body ? { body: JSON.stringify({ body: maskBadWords(body.trim()) }) } : {}),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || 'Could not update the post.');
@@ -154,23 +161,38 @@ export default function ForumScreen() {
 
   const addComment = async (postId: string) => {
     const text = (commentDrafts[postId] || '').trim();
-    if (!user?.token || !text) return;
-    const response = await fetch(`${API_BASE_URL}/api/community/posts/${postId}/comments`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
-      body: JSON.stringify({ body: text }),
-    });
-    const data = await response.json();
-    if (!response.ok) { setMessage(data.message || 'Could not add the comment.'); return; }
-    setCommentDrafts((current) => ({ ...current, [postId]: '' }));
-    setOpenComments((current) => ({ ...current, [postId]: true }));
-    await load();
+    if (!user?.token || !text || pendingCommentIdsRef.current.has(postId)) return;
+
+    // Set the ref synchronously so two taps in the same render cannot both post.
+    pendingCommentIdsRef.current.add(postId);
+    setPendingCommentIds(new Set(pendingCommentIdsRef.current));
+    setMessage('');
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/community/posts/${postId}/comments`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
+        body: JSON.stringify({ body: maskBadWords(text) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || data.error || 'Could not add the comment.');
+
+      setCommentDrafts((current) => current[postId]?.trim() === text
+        ? { ...current, [postId]: '' }
+        : current);
+      setOpenComments((current) => ({ ...current, [postId]: true }));
+      await load();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not add the comment.');
+    } finally {
+      pendingCommentIdsRef.current.delete(postId);
+      setPendingCommentIds(new Set(pendingCommentIdsRef.current));
+    }
   };
 
   const changeComment = async (commentId: string, method: 'PATCH' | 'DELETE', body?: string) => {
     if (!user?.token) return;
     const response = await fetch(`${API_BASE_URL}/api/community/comments/${commentId}`, {
       method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
-      ...(body ? { body: JSON.stringify({ body }) } : {}),
+      ...(body ? { body: JSON.stringify({ body: maskBadWords(body.trim()) }) } : {}),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || 'Could not update the comment.');
@@ -194,7 +216,7 @@ export default function ForumScreen() {
             style={styles.backButton}
             onPress={() => router.back()}
             accessibilityRole="button"
-            accessibilityLabel="Bumalik sa nakaraang pahina"
+            accessibilityLabel={t('Back to previous page')}
           >
             <Ionicons name="arrow-back" size={22} color="#1F5C3E" />
             <Text style={styles.backButtonText}>Bumalik</Text>
@@ -205,8 +227,12 @@ export default function ForumScreen() {
             <View style={styles.heroDecorSmall} />
             <View style={styles.heroText}>
               <Text style={styles.eyebrow}>AUREA</Text>
-              <Text style={styles.title}>Komunidad</Text>
-              <Text style={styles.subtitle}>Mga usapan ng Pateros</Text>
+              <Text style={styles.title}>
+                {language === 'filipino' ? 'Komunidad' : 'Community'}
+              </Text>
+              <Text style={styles.subtitle}>
+                {language === 'filipino' ? 'Mga usapan ng Pateros' : 'Discussions in Pateros'}
+              </Text>
             </View>
             <View style={styles.heroIcon}><Ionicons name="people" size={34} color="#1F5C3E" /></View>
           </View>
@@ -217,7 +243,7 @@ export default function ForumScreen() {
               <Avatar name={myName} size={40} />
               <TextInput
                 style={styles.composerInput}
-                placeholder="Ano ang gusto mong ibahagi?"
+                placeholder="What would you like to share?"
                 placeholderTextColor="#71857A"
                 value={body}
                 onChangeText={(t: string) => setBody(t.slice(0, MAX_POST))}
@@ -231,7 +257,7 @@ export default function ForumScreen() {
                 onPress={publish}
                 disabled={!canPost}
                 accessibilityRole="button"
-                accessibilityLabel="Publish post"
+                accessibilityLabel={t('Publish post')}
               >
                 {saving ? <ActivityIndicator color="#fff" size="small" /> : <><Ionicons name="paper-plane" size={16} color="#fff" /><Text style={styles.postButtonText}>Post</Text></>}
               </Pressable>
@@ -281,16 +307,16 @@ export default function ForumScreen() {
                       <Text style={styles.author}>{author}</Text>
                       {isMine && <View style={styles.youBadge}><Text style={styles.youBadgeText}>You</Text></View>}
                     </View>
-                    <Text style={styles.meta}>{timeAgo(post.created_at)}</Text>
+                    <Text style={styles.meta}>{timeAgo(post.created_at, language, t)}</Text>
                   </View>
                   {isMine && editingPost !== post.id && (
                     <View style={styles.ownerActions}>
-                      <Pressable onPress={() => { setEditingPost(post.id); setEditBody(post.body); }} style={styles.iconButton} accessibilityRole="button" accessibilityLabel="Edit post">
+                      <Pressable onPress={() => { setEditingPost(post.id); setEditBody(post.body); }} style={styles.iconButton} accessibilityRole="button" accessibilityLabel={t('Edit post')}>
                         <Ionicons name="create-outline" size={20} color="#1F5C3E" />
                       </Pressable>
                       <Pressable
-                        onPress={() => Alert.alert('Delete post', 'Delete this post?', [{ text: 'Cancel' }, { text: 'Delete', style: 'destructive', onPress: () => changePost(post.id, 'DELETE').catch((error) => setMessage(error.message)) }])}
-                        style={styles.iconButton} accessibilityRole="button" accessibilityLabel="Delete post"
+                        onPress={() => Alert.alert(t('Delete post'), t('Delete this post?'), [{ text: t('Cancel') }, { text: t('Delete'), style: 'destructive', onPress: () => changePost(post.id, 'DELETE').catch((error) => setMessage(error.message)) }])}
+                        style={styles.iconButton} accessibilityRole="button" accessibilityLabel={t('Delete post')}
                       >
                         <Ionicons name="trash-outline" size={20} color="#B3432E" />
                       </Pressable>
@@ -316,11 +342,11 @@ export default function ForumScreen() {
 
                 {/* Action bar */}
                 <View style={styles.actionBar}>
-                  <Pressable onPress={() => void toggleLike(post.id)} style={[styles.pill, post.liked_by_me && styles.pillLiked]} disabled={pendingLikeIds.has(post.id)} accessibilityRole="button" accessibilityLabel={post.liked_by_me ? `Unlike post, ${post.likes_count || 0} likes` : `Like post, ${post.likes_count || 0} likes`}>
+                  <Pressable onPress={() => void toggleLike(post.id)} style={[styles.pill, post.liked_by_me && styles.pillLiked]} disabled={pendingLikeIds.has(post.id)} accessibilityRole="button" accessibilityLabel={`${t(post.liked_by_me ? 'Unlike post' : 'Like post')}, ${post.likes_count || 0} ${t('likes')}`}>
                     <Ionicons name={post.liked_by_me ? 'heart' : 'heart-outline'} size={19} color={post.liked_by_me ? '#B3432E' : '#4F6558'} />
                     <Text style={[styles.pillText, post.liked_by_me && { color: '#B3432E' }]}>{post.likes_count || 0}</Text>
                   </Pressable>
-                  <Pressable onPress={() => setOpenComments((c) => ({ ...c, [post.id]: !c[post.id] }))} style={[styles.pill, commentsOpen && styles.pillActive]} accessibilityRole="button" accessibilityLabel="Toggle comments">
+                  <Pressable onPress={() => setOpenComments((c) => ({ ...c, [post.id]: !c[post.id] }))} style={[styles.pill, commentsOpen && styles.pillActive]} accessibilityRole="button" accessibilityLabel={t('Toggle comments')}>
                     <Ionicons name={commentsOpen ? 'chatbubble' : 'chatbubble-outline'} size={18} color={commentsOpen ? '#1F5C3E' : '#4F6558'} />
                     <Text style={[styles.pillText, commentsOpen && { color: '#1F5C3E' }]}>{comments.length}</Text>
                   </Pressable>
@@ -336,7 +362,7 @@ export default function ForumScreen() {
                         <View style={styles.comment} key={comment.id}>
                           <Avatar name={cName} size={30} />
                           <View style={styles.commentBubble}>
-                            <Text style={styles.commentMeta}>{cName}{cMine ? ' · You' : ''}</Text>
+                            <Text style={styles.commentMeta}>{cName}{cMine ? ` · ${t('You')}` : ''}</Text>
                             {editingComment === comment.id
                               ? <TextInput style={styles.commentEditInput} value={editBody} onChangeText={setEditBody} multiline />
                               : <Text style={styles.commentBody}>{comment.body}</Text>}
@@ -348,7 +374,7 @@ export default function ForumScreen() {
                             ) : (
                               <View style={styles.commentActions}>
                                 <Pressable onPress={() => { setEditingComment(comment.id); setEditBody(comment.body); }} style={styles.commentAction}><Text style={styles.actionText}>Edit</Text></Pressable>
-                                <Pressable onPress={() => Alert.alert('Delete comment', 'Delete this comment?', [{ text: 'Cancel' }, { text: 'Delete', style: 'destructive', onPress: () => changeComment(comment.id, 'DELETE').catch((error) => setMessage(error.message)) }])} style={styles.commentAction}><Text style={styles.deleteText}>Delete</Text></Pressable>
+                                <Pressable onPress={() => Alert.alert(t('Delete comment'), t('Delete this comment?'), [{ text: t('Cancel') }, { text: t('Delete'), style: 'destructive', onPress: () => changeComment(comment.id, 'DELETE').catch((error) => setMessage(error.message)) }])} style={styles.commentAction}><Text style={styles.deleteText}>Delete</Text></Pressable>
                               </View>
                             ))}
                           </View>
@@ -370,11 +396,15 @@ export default function ForumScreen() {
                   />
                   <Pressable
                     onPress={() => addComment(post.id)}
-                    style={[styles.sendButton, !(commentDrafts[post.id] || '').trim() && styles.sendButtonDisabled]}
+                    disabled={pendingCommentIds.has(post.id) || !(commentDrafts[post.id] || '').trim()}
+                    style={[styles.sendButton, (!(commentDrafts[post.id] || '').trim() || pendingCommentIds.has(post.id)) && styles.sendButtonDisabled]}
                     accessibilityRole="button"
-                    accessibilityLabel="Send comment"
+                    accessibilityLabel={t('Send comment')}
+                    accessibilityState={{ disabled: pendingCommentIds.has(post.id) }}
                   >
-                    <Ionicons name="send" size={16} color="#fff" />
+                    {pendingCommentIds.has(post.id)
+                      ? <ActivityIndicator size="small" color="#fff" />
+                      : <Ionicons name="send" size={16} color="#fff" />}
                   </Pressable>
                 </View>
               </View>

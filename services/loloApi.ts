@@ -1,7 +1,7 @@
 /**
  * services/loloApi.ts
  * ─────────────────────────────────────────────────────────────────────────────
- * API service layer for LOLO AUREA AI Companion.
+ * API service layer for the Lolo Pat AI Companion.
  *
  * All network calls to the Flask backend go through this file.
  * No other file should directly call fetch() for LOLO endpoints.
@@ -39,10 +39,20 @@ function resolveBaseUrl(): string {
   const hasLanHost = /^\d{1,3}(\.\d{1,3}){3}$/.test(lanHost);
 
   const envUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
+  const browserHost = Platform.OS === 'web' && typeof window !== 'undefined'
+    ? window.location.hostname
+    : '';
+  const hasBrowserHost = !!browserHost && browserHost !== 'localhost' && browserHost !== '127.0.0.1';
 
   if (envUrl) {
-    // Replace localhost / 127.0.0.1 with the real LAN IP for Android devices
+    // A browser on another device cannot reach the development machine through its own localhost.
     if (envUrl.includes('localhost') || envUrl.includes('127.0.0.1')) {
+      if (!__DEV__) return 'https://aurea-advanced-unified-records-and.onrender.com';
+      if (hasBrowserHost) {
+        return envUrl
+          .replace('localhost', browserHost)
+          .replace('127.0.0.1', browserHost);
+      }
       if (hasLanHost) {
         return envUrl
           .replace('localhost', lanHost)
@@ -58,6 +68,7 @@ function resolveBaseUrl(): string {
   }
 
   if (!__DEV__) return 'https://aurea-advanced-unified-records-and.onrender.com';
+  if (hasBrowserHost) return `http://${browserHost}:5000`;
   if (hasLanHost) return `http://${lanHost}:5000`;
   if (Platform.OS === 'android') return 'http://10.0.2.2:5000';
   return 'http://localhost:5000';
@@ -103,12 +114,12 @@ async function apiRequest<T>(
   return data as T;
 }
 
-// ─── LOLO AUREA Endpoints ────────────────────────────────────────────────────
+// ─── LOLO PAT Endpoints ────────────────────────────────────────────────────
 
 /**
  * POST /api/lolo/chat
  *
- * Sends a message to LOLO AUREA and receives an AI response with emotion.
+ * Sends a message to Lolo Pat and receives an AI response with emotion.
  *
  * @example
  * const res = await sendLoloMessage({
@@ -219,7 +230,7 @@ export async function streamLoloMessage(
 /**
  * GET /api/lolo/health
  *
- * Checks if the LOLO AUREA backend is online and AI is configured.
+ * Checks if the LOLO PAT backend is online and AI is configured.
  * Used by the companion UI to show connection status.
  */
 export async function checkLoloHealth(): Promise<{
@@ -274,6 +285,8 @@ interface LoloTTSResult {
   durationMs: number;
   visemes: { timeMs: number; visemeId: number; amplitude: number; phoneme: string }[];
   voiceName: string;
+  speechText?: string;
+  wordBoundaries?: { wordIndex: number; text: string; startSec: number; endSec: number }[];
 }
 
 export async function requestLoloTTS(payload: {

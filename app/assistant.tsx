@@ -17,11 +17,16 @@ import { useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 
 import BlenderElder3D from '../components/assistant/BlenderElder3D';
-import { speechEngine } from '../lib/speechEngine';
+import { speechEngine, type SpeechWordBoundary } from '../lib/speechEngine';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { DARK_SURFACES } from '../lib/appTheme';
 import { Emotion } from '../types/lolo';
+import {
+  detectLoloReplyLanguage,
+  matchLoloFastIntent,
+  type LoloReplyLanguage,
+} from '../lib/loloFastIntents';
 import {
   requestLoloTTS,
   streamLoloMessage,
@@ -31,8 +36,11 @@ interface SpeechTopic {
   icon: keyof typeof Ionicons.glyphMap;
   title: string;
   desc: string;
+  englishTitle: string;
+  englishDesc: string;
   action: string | null;
   speechText: string;
+  englishSpeechText: string;
   emotion?: Emotion;
 }
 
@@ -45,63 +53,84 @@ const VOICE_TOPICS: SpeechTopic[] = [
     icon: 'card',
     title: 'Digital ID & QR Code',
     desc: 'Paliwanag at pagbukas ng inyong Senior ID',
+    englishTitle: 'Digital ID & QR Code',
+    englishDesc: 'View and open your senior ID',
     action: 'NAVIGATE_DIGITAL_ID',
     speechText:
       'Opo, Nanay at Tatay! Heto po ang inyong AUREA Digital Senior ID na may QR Code. Maaari niyo po itong ipakita sa mga botika, grocery, at kainan para sa inyong 20% discount at VAT exemption alinsunod sa batas.',
+    englishSpeechText: 'Here is your AUREA Digital Senior ID with a QR code. Show it at pharmacies, grocery stores, and restaurants to receive the applicable senior citizen discount and VAT exemption.',
     emotion: 'happy',
   },
   {
     icon: 'gift',
     title: 'Mga Benepisyo sa Pateros',
     desc: 'Lokal na ayuda, kaarawan cash gift, at allowance',
+    englishTitle: 'Pateros Benefits',
+    englishDesc: 'Local assistance, birthday cash gift, and allowance',
     action: 'NAVIGATE_BENEFITS',
     speechText:
       'Sa ating Bayang Pateros, ang bawat rehistradong Senior Citizen ay may natatanggap na Birthday Cash Gift mula sa pamahalaang bayan. Dadalhin ko po kayo sa Benefit Application para sa detalye ng inyong payout.',
+    englishSpeechText: 'Registered senior citizens in Pateros may receive a birthday cash gift from the municipal government. I can take you to the benefit application page for payout details.',
     emotion: 'excited',
   },
   {
     icon: 'megaphone',
     title: 'Mga Anunsyo ng Munisipyo',
     desc: 'Iskedyul ng payout, libreng bakuna, at aktibidad',
+    englishTitle: 'Municipal Announcements',
+    englishDesc: 'Payout schedules, free vaccinations, and activities',
     action: 'NAVIGATE_ANNOUNCEMENTS',
     speechText:
       'Palagi pong mag-antabay sa ating mga anunsyo para sa schedule ng payout, libreng bakuna laban sa flu at pulmonya, at mga aktibidad ng OSCA Pateros.',
+    englishSpeechText: 'Check announcements for payout schedules, free flu and pneumonia vaccinations, and activities from OSCA Pateros.',
     emotion: 'neutral',
   },
   {
     icon: 'calendar',
     title: 'Aking Iskedyul at Appointments',
     desc: 'Iskedyul ng gamot, checkup, at claim ng ayuda',
+    englishTitle: 'My Schedule & Appointments',
+    englishDesc: 'Medicine, check-up, and benefit collection schedules',
     action: 'NAVIGATE_SCHEDULE',
     speechText:
       'Maaari ninyo pong suriin ang inyong nakatakdang appointments sa duktor at mga araw ng payout upang hindi po kayo mahuli sa inyong mga transaksyon.',
+    englishSpeechText: 'You can review your upcoming doctor appointments and payout dates here so you can plan your transactions.',
     emotion: 'thinking',
   },
   {
     icon: 'shield-checkmark',
     title: '20% Discount & RA 9994',
     desc: 'Mga karapatan ng Senior Citizen sa Pilipinas',
+    englishTitle: '20% Discount & RA 9994',
+    englishDesc: 'Senior citizen rights in the Philippines',
     action: null,
     speechText:
       'Sa ilalim ng Republic Act 9994, may karapatan po kayo sa 20 percent discount at exemption sa VAT sa mga gamot, pagkain sa restaurant, pamasahe sa jeep at bus, at 5 percent discount sa kuryente at tubig.',
+    englishSpeechText: 'Under Republic Act 9994, eligible senior citizens may receive discounts and VAT exemptions on medicines, restaurant meals, public transportation, and certain utility bills. Please check current rules and requirements with the service provider.',
     emotion: 'happy',
   },
   {
     icon: 'call',
     title: 'Emergency Hotlines',
     desc: 'Pateros Rescue, Pulis, at OSCA',
+    englishTitle: 'Emergency Hotlines',
+    englishDesc: 'Pateros Rescue, Police, and OSCA',
     action: 'CALL_HOTLINE',
     speechText:
       'Kung kailangan po ninyo ng agarang saklolo, heto po ang mga numero sa Pateros: Rescue (02) 8642-5159 o 911, PNP Pateros (02) 8642-2240, at OSCA Office sa Munisipyo.',
+    englishSpeechText: 'For urgent help in Pateros, call Rescue at (02) 8642-5159 or 911, PNP Pateros at (02) 8642-2240, or contact the OSCA office at the municipal hall.',
     emotion: 'neutral',
   },
   {
     icon: 'heart',
     title: 'Payong Pangkalusugan',
     desc: 'Paalala sa gamot, tubig, at kalusugan',
+    englishTitle: 'Health Tips',
+    englishDesc: 'Reminders about medicine, water, and wellbeing',
     action: null,
     speechText:
       'Huwag pong kakalimutang uminom ng sapat na tubig araw-araw, mag-ehersisyo ng banayad sa umaga, at inumin sa tamang oras ang inyong maintenance medicines. Mahalaga po ang inyong kalusugan!',
+    englishSpeechText: 'Remember to drink enough water, do gentle exercise if it is safe for you, and take your prescribed maintenance medicines as directed. Your health matters!',
     emotion: 'happy',
   },
 ];
@@ -140,23 +169,15 @@ function takeSpeechUnit(
   buffer: string,
   flush = false
 ): { text: string; rest: string } {
-  const sentenceEnd = /[.!?](?:["')\]]*)\s+/.exec(buffer);
-  if (sentenceEnd) {
-    const splitAt = sentenceEnd.index + sentenceEnd[0].length;
-    return {
-      text: buffer.slice(0, splitAt).trim(),
-      rest: buffer.slice(splitAt),
-    };
+  const phraseEnd = /[.!?](?:["')\]]*)\s+/.exec(buffer);
+  if (phraseEnd) {
+    const splitAt = phraseEnd.index + phraseEnd[0].length;
+    return { text: buffer.slice(0, splitAt).trim(), rest: buffer.slice(splitAt).trimStart() };
   }
 
   if (buffer.length > 180) {
     const splitAt = buffer.lastIndexOf(' ', 160);
-    if (splitAt > 0) {
-      return {
-        text: buffer.slice(0, splitAt).trim(),
-        rest: buffer.slice(splitAt + 1),
-      };
-    }
+    if (splitAt > 0) return { text: buffer.slice(0, splitAt).trim(), rest: buffer.slice(splitAt + 1) };
   }
 
   return flush
@@ -171,22 +192,88 @@ function takeSpeechUnit(
 export default function AssistantScreen() {
   const router = useRouter();
   const { user } = useAuth();
-  const dark = useSettings().colorScheme === 'dark';
+  const { colorScheme, language } = useSettings();
+  const dark = colorScheme === 'dark';
+  const speechLanguage = language === 'filipino' ? 'fil' : 'en';
+  useEffect(() => {
+    speechEngine.setRecognitionLanguage(speechLanguage === 'fil' ? 'fil-PH' : 'en-US');
+  }, [speechLanguage]);
   const styles = dark ? darkStyles : lightStyles;
   const { width } = useWindowDimensions();
 
   const isWebDesktop =
     Platform.OS === 'web' && width > 768;
 
-  const handsFreeRef = useRef(true);   // false when the user mutes the mic
   const busyRef = useRef(false);       // true while waiting for an AI answer
   const responseAbortRef = useRef<AbortController | null>(null);
   const responseGenerationRef = useRef(0);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [handsFree, setHandsFree] = useState(true);
+  const subtitleHoldRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const processingFillersRef = useRef(new Map<LoloReplyLanguage, { text: string; audioBase64: string; wordBoundaries?: SpeechWordBoundary[]; speechText?: string }[]>());
+  const fillerLoadRef = useRef(new Map<LoloReplyLanguage, Promise<void>>());
+  const fillerAttemptedRef = useRef(new Set<LoloReplyLanguage>());
+  const lastFillerTextRef = useRef('');
+  // SpeechEngine is the authoritative mute state; React mirrors it for UI.
+  const [handsFree, setHandsFree] = useState(() => speechEngine.isHandsFreeEnabled());
+  const updateHandsFreeEnabled = (enabled: boolean, reason: string) => {
+    speechEngine.setHandsFreeEnabled(enabled, reason);
+    setHandsFree(enabled);
+  };
 
-   const resumeListening = () => {
-    if (!handsFreeRef.current || busyRef.current) return;
+  const preloadProcessingFillers = (replyLanguage: LoloReplyLanguage): Promise<void> => {
+    if (processingFillersRef.current.has(replyLanguage)) return Promise.resolve();
+    const existingLoad = fillerLoadRef.current.get(replyLanguage);
+    if (existingLoad) return existingLoad;
+    if (fillerAttemptedRef.current.has(replyLanguage)) return Promise.resolve();
+    const fillerTexts: Record<LoloReplyLanguage, string[]> = {
+      fil: ['Sandali lang po, nag-iisip si Lolo.', 'Teka lang po, iniisip ni Lolo.'],
+      en: ['One moment, I am thinking.', 'Please give me a moment to think.'],
+      ceb: ['Kadiyot lang, naghunahuna pa ko.', 'Hulat sa kadiyot, palihug.'],
+      ilo: ['Uray man, panpanunotek pay.', 'Sagpaminsan, utobek daytoy.'],
+    };
+
+    const preloadStartedAt = Date.now();
+    const load = Promise.all(
+      fillerTexts[replyLanguage].map(async (text) => {
+        try {
+          const result = await requestLoloTTS({
+            text,
+            language: replyLanguage,
+          });
+          return result.success && result.audioBase64
+            ? { text, audioBase64: result.audioBase64, wordBoundaries: result.wordBoundaries, speechText: result.speechText }
+            : null;
+        } catch (error) {
+          console.warn('[LOLO TTS] A waiting phrase could not be preloaded:', error);
+          return null;
+        }
+      })
+    ).then((items) => {
+      const ready = items.filter((item) => item !== null);
+      if (ready.length) {
+        processingFillersRef.current.set(replyLanguage, ready);
+        fillerAttemptedRef.current.add(replyLanguage);
+        console.log(`[LATENCY] processing_fillers_cached language=${replyLanguage} ms=${Date.now() - preloadStartedAt}`);
+      } else {
+        fillerAttemptedRef.current.delete(replyLanguage);
+      }
+    }).catch((error) => {
+      fillerAttemptedRef.current.delete(replyLanguage);
+      console.warn('[LOLO TTS] Could not preload thinking fillers:', error);
+    }).finally(() => {
+      fillerLoadRef.current.delete(replyLanguage);
+    });
+
+    fillerLoadRef.current.set(replyLanguage, load);
+    return load;
+  };
+
+   const resumeListening = (reason = 'unspecified') => {
+    if (!speechEngine.isHandsFreeEnabled()) {
+      console.warn(`[LOLO MIC] Listening restart blocked while muted reason=${reason}`);
+      return;
+    }
+    if (busyRef.current) return;
 
     // cancel any earlier pending start so we never start twice
     if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
@@ -194,11 +281,15 @@ export default function AssistantScreen() {
     // small gap so the mic doesn't catch the tail of Lolo's voice
     resumeTimerRef.current = setTimeout(() => {
       resumeTimerRef.current = null;
-      if (!handsFreeRef.current || busyRef.current) return;
+      if (!speechEngine.isHandsFreeEnabled()) {
+        console.warn(`[LOLO MIC] Delayed listening restart blocked while muted reason=${reason}`);
+        return;
+      }
+      if (busyRef.current) return;
 
       setIsListening(true);
 
-      speechEngine.startHandsFree(
+      void speechEngine.startHandsFree(
         (text) => {
           setIsListening(false);
           setMicLevel(0);
@@ -210,17 +301,31 @@ export default function AssistantScreen() {
           setMicLevel(0);
           if (err?.message === 'quota_exceeded') {
             speechEngine.speak(
-              'Pasensya na po, naubos na ang aming AI quota ngayon. Subukan po ulit mamaya.',
+              language === 'filipino'
+                ? 'Pasensya na po, naubos na ang aming AI quota ngayon. Subukan po ulit mamaya.'
+                : 'Sorry, our AI service has reached its limit for now. Please try again later.',
               () => setIsSpeaking(true),
-              () => { setIsSpeaking(false); }
+              () => { setIsSpeaking(false); },
+              { language: speechLanguage === 'fil' ? 'fil-PH' : 'en-US' }
             );
             return;
           }
           // retry after a short pause so a mic error doesn't permanently kill listening
-          setTimeout(() => resumeListening(), 1500);
+          if (speechEngine.isHandsFreeEnabled()) {
+            setTimeout(() => resumeListening('mic_error_retry'), 1500);
+          } else {
+            console.warn('[LOLO MIC] Mic error retry suppressed because microphone is muted.');
+          }
         },
         (level) => setMicLevel(Math.max(0, Math.min(1, level)))
-      );
+      ).then((started) => {
+        if (!started) {
+          setIsListening(false);
+          if (!speechEngine.isHandsFreeEnabled()) {
+            console.warn(`[LOLO MIC] Start completion ignored while muted reason=${reason}`);
+          }
+        }
+      });
     }, 150);
   };
 
@@ -229,23 +334,52 @@ export default function AssistantScreen() {
   const speakAndResume = (
     text: string,
     audioBase64?: string,
-    onComplete?: () => void
+    onComplete?: () => void,
+    ttsLanguage: string = speechLanguage === 'fil' ? 'fil-PH' : 'en-US'
   ) => {
     busyRef.current = true;
-    const onStart = () => { setIsSpeaking(true); setIsListening(false); };
-    const onEnd   = () => {
-      setIsSpeaking(false);
-      busyRef.current = false;
-      onComplete?.();
-      resumeListening();
+    const speechGeneration = responseGenerationRef.current;
+    if (subtitleHoldRef.current) clearTimeout(subtitleHoldRef.current);
+    const onStart = () => {
+      if (speechGeneration !== responseGenerationRef.current) return;
+      setIsSpeaking(true);
+      setIsListening(false);
+      setCurrentSpeech('');
+    };
+    const finish = () => {
+      if (speechGeneration !== responseGenerationRef.current) return;
+      setCurrentSpeech(text.replace(/\[ACTION:[A-Z_]+\]/g, '').trim());
+      subtitleHoldRef.current = setTimeout(() => {
+        subtitleHoldRef.current = null;
+        if (speechGeneration !== responseGenerationRef.current) return;
+        setIsSpeaking(false);
+        busyRef.current = false;
+        onComplete?.();
+        resumeListening('tts_complete');
+      }, 300);
     };
 
     speechEngine.stopHandsFree();
 
     if (audioBase64) {
-      speechEngine.speakFromBase64(audioBase64, text, onStart, onEnd);
+      speechEngine.speakFromBase64(
+        audioBase64,
+        text,
+        onStart,
+        finish,
+        ttsLanguage,
+        undefined,
+        (displayText) => {
+          if (speechGeneration === responseGenerationRef.current) setCurrentSpeech(displayText);
+        }
+      );
     } else {
-      speechEngine.speak(text, onStart, onEnd);
+      speechEngine.speak(text, onStart, finish, {
+        language: ttsLanguage,
+        onProgress: (displayText) => {
+          if (speechGeneration === responseGenerationRef.current) setCurrentSpeech(displayText);
+        },
+      });
     }
   };
 
@@ -330,9 +464,9 @@ export default function AssistantScreen() {
   // In-session conversation history sent to the AI for context
   const conversationHistoryRef = useRef<{ role: string; content: string }[]>([]);
 
-  const [currentSpeech, setCurrentSpeech] = useState(
-    'Magandang araw po! Ako si Lolo Pat. Magsalita lamang po upang magtanong.'
-  );
+  const [currentSpeech, setCurrentSpeech] = useState(() => language === 'filipino'
+    ? 'Magandang araw po! Ako si Lolo Pat. Magsalita lamang po upang magtanong.'
+    : 'Good day! I am Lolo Pat. Speak anytime to ask me a question.');
 
   const [activeTopicIndex, setActiveTopicIndex] =
     useState<number | null>(null);
@@ -351,24 +485,39 @@ export default function AssistantScreen() {
       ? `${user.firstName} ${user.lastName || ''}`.trim()
       : '';
 
-    const greetingText = `Magandang araw po${
-      fullName ? `, ${fullName}` : ''
-    }! Ako po si Lolo Pat, ang inyong companion sa AUREA. Nandito po ako upang ipaliwanag ang mga serbisyo sa Pateros. Magsalita lamang po kayo, nakikinig po ako.`;
+    // Warm fillers before hands-free listening starts; Filipino is always ready.
+    void preloadProcessingFillers('fil');
+    if (speechLanguage === 'en') void preloadProcessingFillers('en');
+    (['ceb', 'ilo'] as const).forEach((replyLanguage) => {
+      void preloadProcessingFillers(replyLanguage);
+    });
+
+    const greetingText =
+  language === 'filipino'
+    ? `Magandang araw po${fullName ? `, ${fullName}` : ''}! Ako po si Lolo Pat, ang inyong companion sa AUREA. Magsalita lamang po kayo, nakikinig po ako.`
+    : `Good day${fullName ? `, ${fullName}` : ''}! I am Lolo Pat, your AUREA companion. Please speak whenever you are ready; I am listening.`;
 
     setCurrentSpeech(greetingText);
 
     const timer = setTimeout(() => {
       speakAndResume(greetingText);
     }, 600);
+    console.log(`[LOLO MIC] Assistant mount mute_state=${speechEngine.isHandsFreeEnabled() ? 'unmuted' : 'muted'}`);
 
     return () => {
       clearTimeout(timer);
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      if (subtitleHoldRef.current) clearTimeout(subtitleHoldRef.current);
       responseAbortRef.current?.abort();
-      handsFreeRef.current = false;
-      speechEngine.stopHandsFree();
+      // Stop capture but preserve the mute preference across this effect's
+      // language changes and screen remounts.
+      speechEngine.stopHandsFree('assistant_effect_cleanup');
       speechEngine.stop();
     };
-  }, [user]);
+  }, [user, language]);
   // ───────────────────────────────────────────────────────────────────────────
   // SYSTEM ACTIONS
   // ───────────────────────────────────────────────────────────────────────────
@@ -423,8 +572,9 @@ export default function AssistantScreen() {
     setIsSpeaking(false);
     setActiveTopicIndex(index);
     setCurrentEmotion(topic.emotion || 'happy');
-    setCurrentSpeech(topic.speechText);
-    speakAndResume(topic.speechText);
+    const speechText = language === 'filipino' ? topic.speechText : topic.englishSpeechText;
+    setCurrentSpeech(speechText);
+    speakAndResume(speechText);
     handleSystemAction(topic.action);
   };
   // ───────────────────────────────────────────────────────────────────────────
@@ -434,6 +584,43 @@ export default function AssistantScreen() {
   const handleVoiceQuestion = async (queryText: string) => {
     const textToSend = queryText.trim();
     if (!textToSend) return;
+    if (subtitleHoldRef.current) {
+      clearTimeout(subtitleHoldRef.current);
+      subtitleHoldRef.current = null;
+    }
+
+    const transcriptReceivedAt = Date.now();
+    const selectedReplyLanguage: LoloReplyLanguage = speechLanguage;
+    console.log(`[LATENCY] transcript_received chars=${textToSend.length}`);
+    const intentStartedAt = Date.now();
+    const fastReply = matchLoloFastIntent(textToSend, selectedReplyLanguage);
+    console.log(`[LATENCY] intent_detection=${Date.now() - intentStartedAt}ms matched=${Boolean(fastReply)}`);
+
+    if (fastReply) {
+      responseAbortRef.current?.abort();
+      const fastResponseId = ++responseGenerationRef.current;
+      responseAbortRef.current = null;
+      speechEngine.stopHandsFree();
+      speechEngine.stop();
+      busyRef.current = true;
+      setIsListening(false);
+      setIsSpeaking(false);
+      setIsLoading(false);
+      setCurrentEmotion('neutral');
+      setCurrentSpeech(fastReply.text);
+      conversationHistoryRef.current = [
+        ...conversationHistoryRef.current,
+        { role: 'user', content: textToSend },
+        { role: 'assistant', content: fastReply.text },
+      ].slice(-20);
+      console.log(`[LATENCY] fast_intent=${fastReply.intent} transcript_to_match=${Date.now() - transcriptReceivedAt}ms`);
+      if (fastResponseId === responseGenerationRef.current) {
+        speakAndResume(fastReply.text, undefined, () => {
+          console.log(`[LATENCY] total_response_time=${Date.now() - transcriptReceivedAt}ms fast_intent=true`);
+        }, fastReply.language === 'en' ? 'en-US' : fastReply.language === 'ceb' ? 'ceb-PH' : fastReply.language === 'ilo' ? 'ilo-PH' : 'fil-PH');
+      }
+      return;
+    }
 
     const responseId = ++responseGenerationRef.current;
     responseAbortRef.current?.abort();
@@ -449,20 +636,26 @@ export default function AssistantScreen() {
     setIsLoading(true);
     setCurrentEmotion('thinking');
 
-    setCurrentSpeech(
-      'Sandali lang po, iniisip ni Lolo Pat ang inyong tanong...'
-    );
+    setCurrentSpeech('');
 
-    const requestStartedAt = Date.now();
-    const audioQueue: { audioBase64: string; text: string }[] = [];
+    const requestStartedAt = transcriptReceivedAt;
+    const replyLanguage = detectLoloReplyLanguage(textToSend, selectedReplyLanguage);
+    const ttsLanguage = replyLanguage;
+    const nativeTtsLanguage = replyLanguage === 'en' ? 'en-US' : replyLanguage === 'ceb' ? 'ceb-PH' : replyLanguage === 'ilo' ? 'ilo-PH' : 'fil-PH';
+    const audioQueue: { audioBase64: string; text: string; wordBoundaries?: SpeechWordBoundary[]; speechText?: string }[] = [];
     let responseText = '';
     let pendingSpeech = '';
     let audioPlaybackActive = false;
+    let audioChunkGeneration = 0;
     let hasPlayedAudio = false;
     let firstAudioChunk = true;
     let streamFinished = false;
     let fallbackStarted = false;
     let receivedCompleteEvent = false;
+    let responseAudioReady = false;
+    let fillerPlaying = false;
+    let fillerPlaybackToken = 0;
+    let fillerTimer: ReturnType<typeof setTimeout> | null = null;
     let emotion: Emotion = 'neutral';
 
     const finishPlayback = () => {
@@ -472,24 +665,82 @@ export default function AssistantScreen() {
       );
       setIsSpeaking(false);
       busyRef.current = false;
-      resumeListening();
+      resumeListening('response_complete');
     };
 
-    const playNextAudio = () => {
-      if (responseId !== responseGenerationRef.current || audioPlaybackActive) {
+    let playNextAudio = () => {};
+
+    const startProcessingFiller = () => {
+      if (
+        responseId !== responseGenerationRef.current ||
+        responseAudioReady ||
+        fillerPlaying ||
+        hasPlayedAudio
+      ) return;
+
+      const choices = processingFillersRef.current.get(replyLanguage) || [];
+      if (!choices.length) return;
+      const previousIndex = choices.findIndex((item) => item.text === lastFillerTextRef.current);
+      const selected = choices[(previousIndex + 1) % choices.length];
+      if (!selected || selected.text === lastFillerTextRef.current) return;
+
+      fillerPlaying = true;
+      const playbackToken = ++fillerPlaybackToken;
+      lastFillerTextRef.current = selected.text;
+      console.log(`[LATENCY] processing_filler=starting after ${Date.now() - requestStartedAt}ms`);
+      speechEngine.speakFromBase64(
+        selected.audioBase64,
+        selected.text,
+        () => {
+          if (playbackToken !== fillerPlaybackToken || responseId !== responseGenerationRef.current) return;
+          const firstWord = selected.text.match(/\S+/)?.[0] || selected.text;
+          setCurrentSpeech(firstWord);
+          setIsSpeaking(true);
+          console.log(`[LATENCY] frontend_filler_playback_start=${Date.now() - requestStartedAt}ms`);
+        },
+        () => {
+          if (playbackToken !== fillerPlaybackToken || responseId !== responseGenerationRef.current) return;
+          fillerPlaying = false;
+          setIsSpeaking(false);
+          if (responseId === responseGenerationRef.current) playNextAudio();
+        },
+        nativeTtsLanguage,
+        selected.wordBoundaries,
+        (displayText) => {
+          if (playbackToken === fillerPlaybackToken && responseId === responseGenerationRef.current) {
+            setCurrentSpeech(displayText);
+          }
+        },
+        selected.speechText
+      );
+    };
+
+    const maybeStartProcessingFiller = () => {
+      if (responseAudioReady || fillerPlaying || hasPlayedAudio) return;
+      // Never make a TTS network request while a response is in flight.
+      if (!processingFillersRef.current.has(replyLanguage)) return;
+      startProcessingFiller();
+    };
+
+    playNextAudio = () => {
+      if (responseId !== responseGenerationRef.current || audioPlaybackActive || fillerPlaying) {
         return;
       }
 
       const next = audioQueue.shift();
       if (next) {
         audioPlaybackActive = true;
+        const chunkId = ++audioChunkGeneration;
         const onStart = () => {
+          if (responseId !== responseGenerationRef.current || chunkId !== audioChunkGeneration) return;
           hasPlayedAudio = true;
+          setCurrentSpeech('');
           if (firstAudioChunk) {
             firstAudioChunk = false;
             console.log(
               `[LATENCY] frontend_audio_playback_start=${Date.now() - requestStartedAt}ms`
             );
+            console.log(`[LATENCY] frontend_answer_playback_start=${Date.now() - requestStartedAt}ms`);
             setIsSpeaking(true);
             setIsListening(false);
           }
@@ -500,9 +751,19 @@ export default function AssistantScreen() {
           next.text,
           onStart,
           () => {
+            if (responseId !== responseGenerationRef.current || chunkId !== audioChunkGeneration) return;
+            setCurrentSpeech('');
             audioPlaybackActive = false;
             playNextAudio();
-          }
+          },
+          nativeTtsLanguage,
+          next.wordBoundaries,
+          (displayText) => {
+            if (responseId === responseGenerationRef.current && chunkId === audioChunkGeneration) {
+              setCurrentSpeech(displayText);
+            }
+          },
+          next.speechText
         );
         return;
       }
@@ -514,14 +775,15 @@ export default function AssistantScreen() {
           console.log(
             `[LATENCY] total_response_time=${Date.now() - requestStartedAt}ms`
           );
-        });
+        }, nativeTtsLanguage);
         return;
       }
       finishPlayback();
     };
 
-        let ttsQueue = Promise.resolve();
-          let firstSentenceSent = false;
+    let ttsQueue = Promise.resolve();
+    let firstSentenceSent = false;
+    let firstTtsRequestLogged = false;
     let firstSentenceDone: Promise<unknown> = Promise.resolve();
 
     const enqueueSpeech = (rawSentence: string) => {
@@ -530,12 +792,16 @@ export default function AssistantScreen() {
 
       const isFirst = !firstSentenceSent;
       firstSentenceSent = true;
+      if (!firstTtsRequestLogged) {
+        firstTtsRequestLogged = true;
+        console.log(`[LATENCY] frontend_first_tts_request=${Date.now() - requestStartedAt}ms`);
+      }
 
       // First sentence goes out alone; the others wait for it, then run together
       const request = isFirst
-        ? requestLoloTTS({ text: sentence, language: 'fil' }, abortController.signal)
+        ? requestLoloTTS({ text: sentence, language: ttsLanguage }, abortController.signal)
         : firstSentenceDone.then(() =>
-            requestLoloTTS({ text: sentence, language: 'fil' }, abortController.signal)
+            requestLoloTTS({ text: sentence, language: ttsLanguage }, abortController.signal)
           );
       if (isFirst) firstSentenceDone = request.catch(() => undefined);
       request.catch(() => {});
@@ -548,12 +814,28 @@ export default function AssistantScreen() {
         if (!tts.success || !tts.audioBase64) {
           throw new Error(tts.error || 'TTS returned no audio.');
         }
+        if (fillerPlaying) {
+          fillerPlaybackToken += 1;
+          fillerPlaying = false;
+          speechEngine.stop();
+          setIsSpeaking(false);
+        }
+        responseAudioReady = true;
+        if (fillerTimer) {
+          clearTimeout(fillerTimer);
+          fillerTimer = null;
+        }
         if (!hasPlayedAudio && audioQueue.length === 0) {
           console.log(
             `[LATENCY] frontend_first_audio_received=${Date.now() - requestStartedAt}ms`
           );
         }
-        audioQueue.push({ audioBase64: tts.audioBase64, text: sentence });
+        audioQueue.push({
+          audioBase64: tts.audioBase64,
+          text: sentence,
+          wordBoundaries: tts.wordBoundaries,
+          speechText: tts.speechText,
+        });
         playNextAudio();
       }).catch((error: unknown) => {
         if (!abortController.signal.aborted) {
@@ -572,11 +854,17 @@ export default function AssistantScreen() {
       pendingSpeech = next.rest;
     };
 
+    fillerTimer = setTimeout(() => {
+      fillerTimer = null;
+      maybeStartProcessingFiller();
+    }, 200);
+
     try {
+      console.log(`[LATENCY] frontend_backend_request_start=${Date.now() - requestStartedAt}ms`);
       await streamLoloMessage({
         userId: Number((user as any)?.id || 0),
         message: textToSend,
-        language: 'fil',
+        language: ttsLanguage,
         history: conversationHistoryRef.current.slice(-6),
         userProfile: user
           ? {
@@ -591,9 +879,6 @@ export default function AssistantScreen() {
           responseText += event.text;
           pendingSpeech += event.text;
           queueCompleteSentences();
-          if (event.text.includes('.') || event.text.includes('!') || event.text.includes('?')) {
-            setCurrentSpeech(responseText.trim());
-          }
           return;
         }
         if (event.type === 'complete') {
@@ -606,7 +891,6 @@ export default function AssistantScreen() {
             { role: 'assistant', content: responseText },
           ].slice(-20);
           setCurrentEmotion(emotion);
-          setCurrentSpeech(responseText);
           if (event.action) handleSystemAction(event.action);
         }
       }, abortController.signal);
@@ -629,20 +913,24 @@ export default function AssistantScreen() {
         queueCompleteSentences(true);
         await ttsQueue;
         streamFinished = true;
-        setCurrentSpeech(responseText.trim());
         setCurrentEmotion(emotion);
         playNextAudio();
       } else {
-        const fallbackText =
-          'Pasensya na po, medyo mahina ang signal. Subukan po nating muli o magtanong ulit.';
+        const fallbackText = language === 'filipino'
+          ? 'Pasensya na po, medyo mahina ang signal. Subukan po nating muli o magtanong ulit.'
+          : 'Sorry, the connection seems weak. Please try again or ask another question.';
         setCurrentSpeech(fallbackText);
         speakAndResume(fallbackText, undefined, () => {
           console.log(
             `[LATENCY] total_response_time=${Date.now() - requestStartedAt}ms`
           );
-        });
+        }, nativeTtsLanguage);
       }
     } finally {
+      if (fillerTimer) {
+        clearTimeout(fillerTimer);
+        fillerTimer = null;
+      }
       if (responseId === responseGenerationRef.current) {
         responseAbortRef.current = null;
         setIsLoading(false);
@@ -654,18 +942,19 @@ export default function AssistantScreen() {
   // ───────────────────────────────────────────────────────────────────────────
 
     const handleToggleListening = () => {
-    if (handsFreeRef.current) {
+    if (speechEngine.isHandsFreeEnabled()) {
       // mute
-      handsFreeRef.current = false;
-      setHandsFree(false);
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      updateHandsFreeEnabled(false, 'mute_button');
       setIsListening(false);
       setMicLevel(0);
-      speechEngine.stopHandsFree();
     } else {
       // unmute
-      handsFreeRef.current = true;
-      setHandsFree(true);
-      resumeListening();
+      updateHandsFreeEnabled(true, 'unmute_button');
+      resumeListening('unmute_button');
     }
   };
   // ───────────────────────────────────────────────────────────────────────────
@@ -678,7 +967,8 @@ export default function AssistantScreen() {
     speechEngine.speak(
       currentSpeech,
       () => setIsSpeaking(true),
-      () => setIsSpeaking(false)
+      () => setIsSpeaking(false),
+      { language: speechLanguage === 'fil' ? 'fil-PH' : 'en-US' }
     );
   };
 
@@ -722,23 +1012,6 @@ export default function AssistantScreen() {
                 <Text style={styles.backButtonText}>Bumalik</Text>
               </TouchableOpacity>
 
-              <TouchableOpacity
-                style={styles.memoriesBtn}
-                onPress={() => {
-                  speechEngine.stop();
-                  router.push('/memories' as any);
-                }}
-                accessibilityLabel="Tingnan ang mga Alaala ni Lolo"
-              >
-                <Ionicons
-                  name="book-outline"
-                  size={20}
-                  color={dark ? DARK_SURFACES.accent : '#1F5C3E'}
-                />
-                <Text style={styles.memoriesBtnText}>
-                  Alaala
-                </Text>
-              </TouchableOpacity>
             </View>
 
             <View style={styles.headerCard}>
@@ -750,7 +1023,7 @@ export default function AssistantScreen() {
                   Lolo Pat
                 </Text>
                 <Text style={styles.headerSubtitle}>
-                  Pasalitang gabay para sa senior citizens ng Pateros.
+                  Voice guide for senior citizens in Pateros.
                 </Text>
               </View>
             </View>
@@ -818,7 +1091,7 @@ export default function AssistantScreen() {
                         styles.speakingPillText
                       }
                     >
-                      Lolo Aurea is speaking...
+                      Lolo Pat is speaking...
                     </Text>
                   </View>
                 )}
@@ -848,7 +1121,22 @@ export default function AssistantScreen() {
                         styles.speakingPillText
                       }
                     >
-                      Nakikinig si Lolo Aurea...
+                      Nakikinig si Lolo Pat...
+                    </Text>
+                  </View>
+                )}
+
+                {!!currentSpeech && (isSpeaking || isLoading) && (
+                  <View
+                    style={[styles.subtitleCard, dark && styles.subtitleCardDark]}
+                    accessibilityLiveRegion="polite"
+                    accessibilityLabel={`Lolo Pat says: ${currentSpeech}`}
+                  >
+                    <Text style={[styles.subtitleLabel, dark && styles.subtitleLabelDark]}>
+                      LOLO PAT
+                    </Text>
+                    <Text style={[styles.subtitleText, dark && styles.subtitleTextDark]}>
+                      {currentSpeech}
                     </Text>
                   </View>
                 )}
@@ -886,7 +1174,7 @@ export default function AssistantScreen() {
               <Text
                 style={styles.sectionSubtitle}
               >
-                Pindutin ang alinmang kard upang ipaliwanag ito ni Lolo Aurea.
+                Pindutin ang alinmang kard upang ipaliwanag ito ni Lolo Pat.
               </Text>
 
               <View style={styles.topicGrid}>
@@ -963,7 +1251,7 @@ export default function AssistantScreen() {
                               },
                             ]}
                           >
-                            {topic.title}
+                            {language === 'filipino' ? topic.title : topic.englishTitle}
                           </Text>
 
                           <Text
@@ -971,7 +1259,7 @@ export default function AssistantScreen() {
                               styles.topicDesc
                             }
                           >
-                            {topic.desc}
+                            {language === 'filipino' ? topic.desc : topic.englishDesc}
                           </Text>
 
                         </View>
@@ -1132,22 +1420,6 @@ const lightStyles = StyleSheet.create({
     maxWidth: 520,
   },
 
-  memoriesBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#DDF3E4',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 16,
-  },
-
-  memoriesBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#1F5C3E',
-  },
-
   // ─────────────────────────────────────────────────────────────────────────
   // SCROLL
   // ─────────────────────────────────────────────────────────────────────────
@@ -1274,6 +1546,49 @@ const lightStyles = StyleSheet.create({
           '0 3px 12px rgba(0,0,0,0.08)',
       },
     }),
+  },
+
+  subtitleCard: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 58,
+    maxHeight: 132,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderRadius: 16,
+    backgroundColor: 'rgba(18, 32, 24, 0.92)',
+    zIndex: 11,
+  },
+
+  subtitleCardDark: {
+    backgroundColor: 'rgba(10, 18, 14, 0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+
+  subtitleLabel: {
+    color: '#BCE4C8',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.2,
+    marginBottom: 4,
+  },
+
+  subtitleLabelDark: {
+    color: '#A9DDB8',
+  },
+
+  subtitleText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '600',
+    lineHeight: 22,
+    textAlign: 'center',
+  },
+
+  subtitleTextDark: {
+    color: '#FFFFFF',
   },
 
   listeningPill: {
@@ -1505,8 +1820,6 @@ const darkStyles = StyleSheet.create({
   safeArea: { ...lightStyles.safeArea, backgroundColor: DARK_SURFACES.bg },
   backButton: { ...lightStyles.backButton, backgroundColor: DARK_SURFACES.primarySoft },
   backButtonText: { ...lightStyles.backButtonText, color: DARK_SURFACES.accent },
-  memoriesBtn: { ...lightStyles.memoriesBtn, backgroundColor: DARK_SURFACES.primarySoft },
-  memoriesBtnText: { ...lightStyles.memoriesBtnText, color: DARK_SURFACES.accent },
   avatarStage: { ...lightStyles.avatarStage, borderColor: DARK_SURFACES.line },
   avatarGlow: { ...lightStyles.avatarGlow, backgroundColor: 'rgba(139,211,166,0.12)' },
   speakingPill: {

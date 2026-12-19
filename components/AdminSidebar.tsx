@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Platform, Pressable, ScrollView, StyleSheet, Text as NativeText, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Alert, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useAuth } from '../context/AuthContext';
 import { API_BASE_URL } from '../services/loloApi';
+import { fetchUnreadCount } from '../services/chatApi';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSettings } from '../context/SettingsContext';
 import { DARK_SURFACES } from '../lib/appTheme';
+import { Text as NativeText } from './AppText';
 import { publishAccountVerificationCount, subscribeAccountVerificationCount } from '../lib/accountVerificationCount';
 
 type QueueRecord = {
@@ -90,15 +92,31 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
   const [pendingCounts, setPendingCounts] = useState<Record<string, number>>({});
   const [medicalPendingCounts, setMedicalPendingCounts] = useState<Record<string, number>>({});
   const [verificationPendingCount, setVerificationPendingCount] = useState<number | null>(null);
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const hasActiveService = serviceItems.some((item) => item.key === active);
   const servicesOpen = hasActiveService || servicesExpanded;
   useEffect(() => subscribeAccountVerificationCount(setVerificationPendingCount), []);
   useEffect(() => {
+    if (superAdmin || medicalRole || !user?.token) {
+      setChatUnreadCount(0);
+      return;
+    }
+    let activeRequest = true;
+    const refreshUnread = () => {
+      void fetchUnreadCount(user.token!).then((count) => {
+        if (activeRequest) setChatUnreadCount(count);
+      });
+    };
+    refreshUnread();
+    const timer = setInterval(refreshUnread, 15000);
+    return () => { activeRequest = false; clearInterval(timer); };
+  }, [superAdmin, medicalRole, user?.token, active]);
+  useEffect(() => {
     if (superAdmin || !user?.token) return;
     const controller = new AbortController();
-    if (medicalAdmin) {
+    if (medicalRole) {
       const request = async (path: string) => {
         const response = await fetch(`${API_BASE_URL}${path}`, {
           headers: { Authorization: `Bearer ${user.token}` },
@@ -194,18 +212,22 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
         { key: 'seniors', label: 'Seniors', icon: 'person', route: '/admin-senior-citizens' },
         { key: 'issues', label: 'Reports & feedback', icon: 'flag', route: '/admin-management', params: { section: 'issues' } },
         { key: 'services', label: 'Service records', icon: 'documents', route: '/admin-records' },
+        { key: 'checkup-records', label: 'Check-up records', icon: 'documents', route: '/admin-checkup-records' },
         { key: 'blockchain', label: 'Polygon blockchain', icon: 'cube', route: '/admin-blockchain' },
         { key: 'audit', label: 'Audit logs', icon: 'server', route: '/admin-management', params: { section: 'audit' } },
+        { key: 'settings', label: 'Settings', icon: 'settings-outline', route: '/settings' },
       ]
     : medicalRole
       ? [
           { key: 'Home', label: 'Home', icon: 'grid', route: '/admin-dashboard' },
           ...(medicalAdmin ? [
+              { key: 'services', label: 'Records', icon: 'documents', route: '/admin-records' },
             { key: 'checkups', label: 'Appointments', icon: 'calendar', route: '/admin-checkup-appointments' },
             { key: 'checkup-records', label: 'Check-up records', icon: 'documents', route: '/admin-checkup-records' },
             { key: 'checkup-feedback', label: 'Check-up feedback', icon: 'chatbox-ellipses', route: '/admin-checkup-feedback' },
-            { key: 'emergency', label: 'Emergency reports', icon: 'warning', route: '/osca-emergency' },
           ] : []),
+          { key: 'emergency', label: 'Emergency reports', icon: 'warning', route: '/osca-emergency' },
+          { key: 'settings', label: 'Settings', icon: 'settings-outline', route: '/settings' },
         ]
       : [
         { key: 'Home', label: 'Home', icon: 'grid', route: '/admin-dashboard' },
@@ -216,6 +238,7 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
         { key: 'service-delivery', label: 'Service Delivery', icon: 'briefcase', route: '/admin-service-delivery' },
         { key: 'services', label: 'Service records', icon: 'documents', route: '/admin-records' },
         { key: 'chat', label: 'Senior chat', icon: 'chatbubbles', route: '/chat' },
+        { key: 'settings', label: 'Settings', icon: 'settings-outline', route: '/settings' },
       ];
 
   const navigate = (item: { route: string; params?: Record<string, string> }) => {
@@ -313,9 +336,11 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
       <ScrollView contentContainerStyle={styles.nav} showsVerticalScrollIndicator={false}>
         {items.map((item) => {
           const selected = active === item.key || (!active && item.key === 'Home');
-          const pendingCount = medicalAdmin
+          const pendingCount = item.key === 'chat' ? chatUnreadCount : medicalAdmin
             ? medicalPendingCounts[item.key]
             : item.key === 'verification' ? verificationPendingCount ?? undefined : undefined;
+          const showPendingCount = pendingCount !== undefined && (item.key !== 'chat' || pendingCount > 0);
+          const badgeCount = pendingCount ?? 0;
           return (
             <React.Fragment key={item.key}>
               <Pressable
@@ -325,8 +350,8 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
                 accessibilityState={{ selected }}
                 style={({ pressed }) => [styles.navItem, compact && styles.navItemCompact, selected && styles.navItemActive, pressed && styles.pressed]}
               >
-                {pendingCount !== undefined && <View style={[styles.pendingCount, compact && styles.pendingCountCompact, pendingCount > 0 && styles.pendingCountPending, selected && pendingCount === 0 && styles.pendingCountActive]}>
-                  <NativeText style={[styles.pendingCountText, ((pendingCount ?? 0) > 0 || selected) && styles.pendingCountTextActive]}>{pendingCount ?? 0}</NativeText>
+                {showPendingCount && <View style={[styles.pendingCount, compact && styles.pendingCountCompact, badgeCount > 0 && styles.pendingCountPending, selected && badgeCount === 0 && styles.pendingCountActive]}>
+                  <NativeText style={[styles.pendingCountText, (badgeCount > 0 || selected) && styles.pendingCountTextActive]}>{badgeCount > 99 ? '99+' : badgeCount}</NativeText>
                 </View>}
                 <Ionicons name={item.icon as any} size={18} color={selected ? '#FFFFFF' : theme.soft} />
                 {!compact && <NativeText style={[styles.navText, selected && styles.navTextActive, dark && !selected && { color: theme.soft }]} numberOfLines={1}>{item.label}</NativeText>}
