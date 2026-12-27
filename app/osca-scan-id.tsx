@@ -2,7 +2,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import { Ionicons } from '@expo/vector-icons';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import StaffSafeAreaView from '../components/StaffSafeAreaView';
 import { Text } from '../components/AppText';
 import { useSettings } from '../context/SettingsContext';
 import { DARK_SURFACES } from '../lib/appTheme';
@@ -44,17 +44,16 @@ export default function OscaScanIdScreen() {
   const statusIsValid = useMemo(() => scanned?.status.trim().toLowerCase() === 'valid', [scanned]);
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <View style={styles.headingRow}>
-          <View style={[styles.headingIcon, { backgroundColor: theme.soft }]}><Ionicons name="qr-code-outline" size={24} color={theme.green} /></View>
-          <View style={styles.headingText}>
-            <Text style={[styles.eyebrow, { color: theme.green }]}>OSCA ADMIN</Text>
-            <Text style={[styles.title, { color: theme.ink }]}>Scan Senior ID</Text>
-            <Text style={[styles.subtitle, { color: theme.muted }]}>Scan a resident’s AUREA digital ID QR code.</Text>
-          </View>
+    <StaffSafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={['top', 'bottom']}>
+      <View style={styles.topbar}>
+        <View style={styles.topbarIcon}><Ionicons name="qr-code-outline" size={22} color="#F6D17A" /></View>
+        <View style={styles.topbarText}>
+          <Text style={styles.eyebrow}>OSCA SERVICES</Text>
+          <Text style={styles.title}>Scan Senior ID</Text>
+          <Text style={styles.subtitle}>Scan a resident’s AUREA digital ID QR code.</Text>
         </View>
-
+      </View>
+      <ScrollView contentContainerStyle={styles.content}>
         {!scanned ? (
           <View style={[styles.cameraCard, { backgroundColor: theme.card, borderColor: theme.line }]}>
             {permission?.granted ? (
@@ -116,7 +115,7 @@ export default function OscaScanIdScreen() {
 
         {!scanned ? <View style={styles.helpRow}><Ionicons name="lock-closed-outline" size={16} color={theme.faint} /><Text style={[styles.helpText, { color: theme.faint }]}>Scan results stay on this screen. Verify the cardholder using OSCA records.</Text></View> : null}
       </ScrollView>
-    </SafeAreaView>
+    </StaffSafeAreaView>
   );
 }
 
@@ -126,13 +125,13 @@ function Detail({ label, value, theme }: { label: string; value: string; theme: 
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  content: { width: '100%', maxWidth: 1040, alignSelf: 'center', padding: 24, paddingBottom: 40, gap: 22 },
-  headingRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  headingIcon: { width: 54, height: 54, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
-  headingText: { flex: 1, gap: 2 },
-  eyebrow: { fontSize: 10, fontWeight: '800', letterSpacing: 1.4 },
-  title: { fontSize: 25, fontWeight: '800' },
-  subtitle: { fontSize: 13, lineHeight: 19 },
+  topbar: { minHeight: 126, marginHorizontal: 18, marginTop: 18, marginBottom: 2, borderRadius: 24, backgroundColor: '#0F3323', paddingHorizontal: 22, paddingVertical: 20, flexDirection: 'row', alignItems: 'center', gap: 14 },
+  topbarIcon: { width: 50, height: 50, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(242,200,121,0.16)' },
+  topbarText: { flex: 1 },
+  eyebrow: { color: '#A8D9B9', fontSize: 11, fontWeight: '800', letterSpacing: 1.1 },
+  title: { color: '#FFFFFF', fontSize: 27, fontWeight: '800', marginTop: 3 },
+  subtitle: { color: '#D5E6DA', fontSize: 13, marginTop: 3 },
+  content: { width: '100%', maxWidth: 1480, alignSelf: 'center', padding: 22, paddingBottom: 40, gap: 22 },
   cameraCard: { overflow: 'hidden', borderWidth: 1, borderRadius: 22, padding: 12 },
   cameraFrame: { width: '100%', height: 380, maxHeight: Platform.OS === 'web' ? 520 : 480, overflow: 'hidden', borderRadius: 15, backgroundColor: '#101814' },
   scanOverlay: { position: 'absolute', width: 230, height: 230, alignSelf: 'center', top: '50%', marginTop: -115 },
