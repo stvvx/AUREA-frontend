@@ -1,5 +1,5 @@
-import React, { useCallback, useState } from 'react';
-import { ActivityIndicator, Alert, Image, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Alert, Image, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, TouchableOpacity, View } from 'react-native';
 import { Text, TextInput } from './AppText';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -10,14 +10,18 @@ import { useSettings } from '../context/SettingsContext';
 import {
   oscaDocumentRequest,
   requestTypeLabel,
+  createOfflineRequirements,
   type OscaDocumentApplication as Application,
   type OscaDocumentRequirements,
   type PhysicalIdType,
 } from '../services/oscaDocumentApi';
 import type { OscaApplicationOptions } from './applications/osca/types';
+import { s as applicationStyles } from './applications/ApplicationLayout';
 import { PhysicalIdButton } from './PhysicalIdControls';
 import { ServiceHero, ServiceReceiptCard } from './ServiceApplicationUI';
 import { API_BASE_URL } from '../services/loloApi';
+import { getQueuedSubmission, isNetworkUnavailable, subscribeToOfflineSubmissionSync } from '../services/offlineSubmissions';
+import { useOfflineStatus } from '../context/OfflineStatusContext';
 
 type Feedback = { rating: number; comments: string; created_at?: string };
 type Checklist = { requirements: OscaDocumentRequirements; application: Application | null; feedback?: Feedback | null };
@@ -34,13 +38,19 @@ const statusLabels = {
 const RATING_LABELS = ['', 'Hindi maganda', 'Medyo mahina', 'Okay lang', 'Maganda', 'Napakahusay'];
 
 function Callout({ icon, tone, children }: { icon: keyof typeof Ionicons.glyphMap; tone: 'info' | 'warn' | 'error' | 'ok'; children: React.ReactNode }) {
-  const t = tone === 'warn' ? { bg: '#FCF1DB', fg: '#7E5417', bar: '#D9A441' }
-    : tone === 'error' ? { bg: '#FBEAE6', fg: '#8E2F1D', bar: '#B3432E' }
-    : tone === 'ok' ? { bg: '#E8F3EC', fg: '#1F5C3E', bar: '#1F5C3E' }
-    : { bg: '#E4EEF8', fg: '#1F4E79', bar: '#4A86C5' };
+  const dark = useSettings().colorScheme === 'dark';
+  const t = dark
+    ? tone === 'warn' ? { bg: '#382C18', fg: '#FFFFFF', icon: '#F2C879', bar: '#B98B3E' }
+      : tone === 'error' ? { bg: '#38211D', fg: '#FFFFFF', icon: '#FFAB9C', bar: '#C96554' }
+        : tone === 'ok' ? { bg: '#1D3024', fg: '#FFFFFF', icon: '#8BD3A6', bar: '#62A77B' }
+          : { bg: '#1B2B3A', fg: '#FFFFFF', icon: '#A8D4FF', bar: '#70A6D8' }
+    : tone === 'warn' ? { bg: '#FCF1DB', fg: '#7E5417', icon: '#7E5417', bar: '#D9A441' }
+      : tone === 'error' ? { bg: '#FBEAE6', fg: '#8E2F1D', icon: '#8E2F1D', bar: '#B3432E' }
+        : tone === 'ok' ? { bg: '#E8F3EC', fg: '#1F5C3E', icon: '#1F5C3E', bar: '#1F5C3E' }
+          : { bg: '#E4EEF8', fg: '#1F4E79', icon: '#1F4E79', bar: '#4A86C5' };
   return (
     <View style={[aLight.callout, { backgroundColor: t.bg, borderLeftColor: t.bar }]}>
-      <Ionicons name={icon} size={21} color={t.fg} />
+      <Ionicons name={icon} size={21} color={t.icon} />
       <Text style={[aLight.calloutText, { color: t.fg }]}>{children}</Text>
     </View>
   );
@@ -62,6 +72,7 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
   const { service, destinationDocument, form } = options;
   const router = useRouter();
   const { user } = useAuth();
+  const offline = useOfflineStatus();
   const token = user?.token;
   const [requestType, setRequestType] = useState<Application['request_type']>(options.requestTypes?.[0] ?? 'new');
   const [beneficiaryDraft, setBeneficiaryDraft] = useState<string | null>(null);
@@ -80,14 +91,51 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
   const [feedbackComments, setFeedbackComments] = useState('');
   const [feedbackSaving, setFeedbackSaving] = useState(false);
 
+  useEffect(() => subscribeToOfflineSubmissionSync((result) => {
+    if (result.url === `${API_BASE_URL}/api/${service}` && result.userId === user?.id) {
+      setRefresh(value => value + 1);
+    }
+  }), [service, user?.id]);
+
   useFocusEffect(
     useCallback(() => {
       if (!token) return;
       let active = true;
+      if (offline) {
+        setChecklist({
+          requirements: createOfflineRequirements(service, user ?? {}, requestType, represented),
+          application: null,
+        });
+        setError('Walang internet. Maaari mong kumpletuhin at isumite ang form; isi-sync ito kapag nakakonekta ka na.');
+        setLoading(false);
+        return () => { active = false; };
+      }
       setLoading(true);
       setError('');
       oscaDocumentRequest<Checklist>(token, service, `?requestType=${requestType}&represented=${represented}`)
-        .then((result) => {
+        .then(async (result) => {
+          // A queued application may still be waiting to sync even after the
+          // device can reach the server. Keep showing it until the server
+          // confirms receipt instead of reopening an empty application form.
+          if (!result.application && user?.id) {
+            try {
+              const queued = await getQueuedSubmission<{
+                requestType?: Application['request_type'];
+              }>(`${API_BASE_URL}/api/${service}`, user.id);
+              if (queued) {
+                result.application = {
+                  id: `offline-${queued.id}`,
+                  request_type: queued.body.requestType ?? requestType,
+                  status: 'Pending',
+                  offline_queued: true,
+                  created_at: queued.createdAt,
+                  review_note: queued.lastSyncError,
+                };
+              }
+            } catch (queueError) {
+              console.warn('[OFFLINE SYNC] Could not restore the saved service application:', queueError);
+            }
+          }
           if (active) {
             setChecklist(result);
             if (service === 'physical-id' && result.requirements.hasPriorApplication) {
@@ -97,8 +145,16 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
         })
         .catch((err) => {
           if (active) {
-            setChecklist(null);
-            setError(err.message);
+            if (offline || isNetworkUnavailable(err)) {
+              setChecklist({
+                requirements: createOfflineRequirements(service, user ?? {}, requestType, represented),
+                application: null,
+              });
+              setError('Walang internet. Maaari mong kumpletuhin at isumite ang form; isi-sync ito kapag nakakonekta ka na.');
+            } else {
+              setChecklist(null);
+              setError(err.message);
+            }
           }
         })
         .finally(() => {
@@ -109,7 +165,7 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
       };
       // Use a new callback to reload while this screen stays focused.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [token, service, requestType, represented, refresh]),
+    }, [token, service, requestType, represented, refresh, offline, user?.id]),
   );
 
   const requirements = checklist?.requirements;
@@ -201,7 +257,10 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
     setSubmitting(true);
     setError('');
     try {
-      const { application: saved } = await oscaDocumentRequest<{ application: Application }>(
+      const { application: saved, offlineQueued } = await oscaDocumentRequest<{
+        application: Application;
+        offlineQueued?: boolean;
+      }>(
         token,
         service,
         '',
@@ -215,11 +274,29 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
             documents.filter(({ onFile }) => !onFile).map(({ key }) => [key, attachments[key]]),
           ),
         },
+        user?.id,
+        (id) => ({
+          offlineQueued: true,
+          application: {
+            id: `offline-${id}`,
+            request_type: requestType,
+            status: 'Pending',
+            offline_queued: true,
+            created_at: new Date().toISOString(),
+          },
+        }),
       );
       setChecklist({ requirements, application: saved });
       setAttachments({});
       setBeneficiaryDraft(null);
       setStartNew(false);
+      if (offlineQueued) {
+        Alert.alert(
+          'Naka-save sa device',
+          'Naka-save ang application mo. Awtomatiko itong isi-sync kapag may internet connection na ulit.',
+        );
+      }
+      setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Hindi na-submit ang application mo.');
     } finally {
@@ -229,7 +306,14 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
 
   return (
     <SafeAreaView style={a.screen}>
-      <ScrollView key={application?.id ?? 'form'} contentContainerStyle={a.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+      <ScrollView
+        key={application?.id ?? 'form'}
+        style={{ flex: 1 }}
+        contentContainerStyle={a.content}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        showsVerticalScrollIndicator={false}
+      >
         <ServiceHero title={options.title} onBack={() => router.back()} description="I-track ang iyong request o magsumite ng kumpletong application para sa serbisyong ito." />
 
         {!token && <Callout icon="log-in-outline" tone="warn">Mag-sign in muna para makapag-apply.</Callout>}
@@ -252,10 +336,16 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
           <ServiceReceiptCard
             title={requestTypeLabel(service, application.request_type)}
             status={application.status}
-            statusLabel={application.status === 'Endorsed' && options.endorser ? `Na-endorse sa ${options.endorser}` : statusLabels[application.status]}
+            statusLabel={application.offline_queued
+              ? 'Naka-save sa device · Isi-sync kapag online'
+              : application.status === 'Endorsed' && options.endorser
+                ? `Na-endorse sa ${options.endorser}`
+                : statusLabels[application.status]}
             reference={application.id}
             date={application.created_at}
-            note={application.review_note}
+            note={application.offline_queued
+              ? 'Naka-save ang application sa device. Hindi pa ito nakikita ng OSCA.'
+              : application.review_note}
           >
             {checklist?.feedback ? (
               <View style={a.feedbackCard}>
@@ -500,25 +590,37 @@ export default function OscaDocumentApplication({ options }: { options: OscaAppl
                   )}
                 </View>
 
-                {/* Submit */}
-                <View style={a.submitWrap}>
-                  {!canSubmit && !submitting && (
-                    <View style={a.hintRow}>
-                      <Ionicons name="lock-closed-outline" size={15} color="#71857A" />
-                      <Text style={a.hintText}>Kumpletuhin muna ang lahat ng kailangan para ma-submit.</Text>
-                    </View>
-                  )}
-                  <PhysicalIdButton
-                    label={submitting ? 'Sine-submit na…' : 'I-submit sa OSCA'}
-                    disabled={!canSubmit || submitting}
-                    onPress={() => void submit()}
-                  />
-                </View>
               </>
             )}
           </>
         )}
       </ScrollView>
+      {applicationFormVisible && (
+        <View style={a.stickyFooter}>
+          <View style={a.submitWrap}>
+            {!canSubmit && !submitting && (
+              <View style={a.hintRow}>
+                <Ionicons name="lock-closed-outline" size={15} color="#71857A" />
+                <Text style={a.hintText}>Kumpletuhin muna ang lahat ng kailangan para ma-submit.</Text>
+              </View>
+            )}
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityState={{ disabled: !canSubmit || submitting }}
+              style={[applicationStyles.submitButton, (!canSubmit || submitting) && applicationStyles.submitButtonDisabled]}
+              onPress={() => void submit()}
+              activeOpacity={0.9}
+              disabled={!canSubmit || submitting}
+            >
+              {submitting ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Text style={applicationStyles.submitText}>Submit Application</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
 
       {/* Feedback sheet */}
       <Modal visible={feedbackOpen} transparent animationType="slide" onRequestClose={() => setFeedbackOpen(false)}>
@@ -574,6 +676,7 @@ const SHADOW = {
 const aLight = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#F6F8F2' },
   content: { padding: 16, paddingBottom: 56, gap: 14 },
+  stickyFooter: { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#F6F8F2' },
   pressed: { opacity: 0.85, transform: [{ scale: 0.99 }] },
 
   loadingRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingVertical: 6 },
@@ -646,6 +749,7 @@ const aLight = StyleSheet.create({
 const aDark = StyleSheet.create({
   ...aLight,
   screen: { ...aLight.screen, backgroundColor: '#101713' },
+  stickyFooter: { ...aLight.stickyFooter, backgroundColor: '#101713' },
   card: { ...aLight.card, backgroundColor: '#19251E', borderColor: '#30443A' },
   feedbackCard: { ...aLight.feedbackCard, backgroundColor: '#19251E', borderColor: '#30443A' },
   feedbackTitle: { ...aLight.feedbackTitle, color: '#F2F6F2' },

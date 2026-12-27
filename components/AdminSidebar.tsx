@@ -259,6 +259,7 @@ export default function AdminSidebar({ role, userName, active, mobileDrawer = fa
         { key: 'announcements', label: 'Announcements', icon: 'megaphone', route: '/admin-announcements' },
         { key: 'verification', label: 'Account Verification', icon: 'shield-checkmark', route: '/account-verification' },
         { key: 'seniors', label: 'Senior citizens', icon: 'people', route: '/admin-senior-citizens' },
+        { key: 'scan-id', label: 'Scan Senior ID', icon: 'qr-code-outline', route: '/osca-scan-id' },
         { key: 'reports', label: 'Reports', icon: 'flag', route: '/admin-issues' },
         { key: 'feedback', label: 'Feedback', icon: 'chatbox-ellipses', route: '/osca-feedback' },
         { key: 'service-delivery', label: 'Service Delivery', icon: 'briefcase', route: '/admin-service-delivery' },

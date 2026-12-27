@@ -1,5 +1,6 @@
 import { useSettings } from '../../context/SettingsContext';
 import { useOfflineStatus } from '../../context/OfflineStatusContext';
+import { isNetworkUnavailable } from '../../services/offlineSubmissions';
 import { DARK_SURFACES } from '../../lib/appTheme';
 import React from 'react';
 import {
@@ -367,8 +368,13 @@ export default function DashboardScreen() {
           return unchanged ? current : nextAnnouncements;
         });
       }
-    } catch {
-      if (!controller.signal.aborted && announcementsScreenFocused.current) {
+    } catch (error) {
+      if (
+        !offline &&
+        !isNetworkUnavailable(error) &&
+        !controller.signal.aborted &&
+        announcementsScreenFocused.current
+      ) {
         setToast({ visible: true, message: 'Announcements are temporarily unavailable.', type: 'error' });
       }
     } finally {
@@ -377,7 +383,7 @@ export default function DashboardScreen() {
         if (manual) setRefreshingAnnouncements(false);
       }
     }
-  }, []);
+  }, [offline]);
 
   useFocusEffect(React.useCallback(() => {
     announcementsScreenFocused.current = true;
@@ -561,29 +567,6 @@ export default function DashboardScreen() {
                 {user && (
                   <TouchableOpacity
                     style={[s.iconBtn, webPointer]}
-                    onPress={() => {
-                      setMenuOpen(false);
-                      router.push('/chat');
-                    }}
-                    activeOpacity={0.8}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityRole="button"
-                    accessibilityLabel="Open OSCA support chat"
-                  >
-                    <Ionicons name="chatbubbles-outline" size={22} color={dark ? C.accent : C.primaryDark} />
-                    {displayedUnreadChatCount > 0 && (
-                      <View style={s.chatBadge}>
-                        <Text style={s.chatBadgeText}>
-                          {displayedUnreadChatCount > 9 ? '9+' : displayedUnreadChatCount}
-                        </Text>
-                      </View>
-                    )}
-                  </TouchableOpacity>
-                )}
-
-                {user && (
-                  <TouchableOpacity
-                    style={[s.iconBtn, webPointer]}
                     onPress={() => setMenuOpen((prev) => !prev)}
                     activeOpacity={0.8}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -594,28 +577,7 @@ export default function DashboardScreen() {
                   </TouchableOpacity>
                 )}
 
-                {user ? (
-                  <TouchableOpacity
-                    style={[s.avatarButton, webPointer]}
-                    onPress={() => {
-                      setMenuOpen(false);
-                      router.push('/profile');
-                    }}
-                    activeOpacity={0.8}
-                    accessibilityRole="button"
-                    accessibilityLabel="Open profile"
-                  >
-                    {avatarSource ? (
-                      <Image
-                        key={avatarSource}
-                        source={{ uri: avatarSource }}
-                        style={s.avatarImg}
-                      />
-                    ) : (
-                      <Ionicons name="person-circle" size={42} color={dark ? C.accent : C.primaryDark} />
-                    )}
-                  </TouchableOpacity>
-                ) : (
+                {!user && (
                   <TouchableOpacity
                     style={[s.loginPill, webPointer]}
                     onPress={() => router.push('/login')}
@@ -1313,8 +1275,8 @@ const createStyles = (C: typeof darkColors, dark: boolean) => StyleSheet.create(
     paddingVertical: 8,
     ...shadow(C.ink, 0.05, 10, 3),
   },
-  offlineNotice: { minHeight: 42, paddingHorizontal: 12, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 12, backgroundColor: dark ? '#44231F' : '#FFF1E8', borderWidth: 1, borderColor: dark ? '#74443B' : '#F0C8B5' },
-  offlineNoticeText: { flex: 1, color: dark ? '#FFC0A8' : '#81351F', fontFamily: 'InterBody', fontSize: 12, lineHeight: 17, fontWeight: '700' },
+  offlineNotice: { minHeight: 42, marginBottom: sp(3), paddingHorizontal: 12, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 12, backgroundColor: dark ? '#44231F' : '#FFF1E8', borderWidth: 1, borderColor: dark ? '#74443B' : '#F0C8B5' },
+  offlineNoticeText: { flex: 1, color: dark ? '#FFC0A8' : '#81351F', fontFamily: 'InterBody', fontSize: 13, lineHeight: 19, fontWeight: '700' },
   searchBarFocused: { borderColor: C.primaryMid },
   searchInput: {
     flex: 1,

@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, TouchableOpacity, View } from 'react-native';
-import { Text, TextInput } from '../AppText';
+import { ActivityIndicator, Alert, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text as AppText, TextInput } from '../AppText';
 import { useAuth } from '../../context/AuthContext';
 import { getUser } from '../../lib/authApi';
 import ApplicationLayout, { calculateAgeFromDob, FIELD_STYLE, s, type ApplicationToast } from './ApplicationLayout';
 import { useFocusEffect } from 'expo-router';
 import { ServiceFeedbackSheet, ServiceReceiptCard } from '../ServiceApplicationUI';
+import { useSettings } from '../../context/SettingsContext';
 import { API_BASE_URL } from '../../services/loloApi';
+import { useOfflineStatus } from '../../context/OfflineStatusContext';
+import { isNetworkUnavailable, subscribeToOfflineSubmissionSync } from '../../services/offlineSubmissions';
 import {
   appointmentStatus,
   checkupRequest,
@@ -14,8 +17,23 @@ import {
   type HealthCenter,
 } from '../../services/checkupApi';
 
+function Text({ style, ...props }: React.ComponentProps<typeof AppText>) {
+  const dark = useSettings().colorScheme === 'dark';
+  return <AppText {...props} style={[style, dark && styles.darkText]} />;
+}
+
+const OFFLINE_HEALTH_CENTERS: HealthCenter[] = [
+  { id: 'Mayor Juan R. Sanchez Health Center', name: 'Mayor Juan R. Sanchez Health Center', address: 'P. Rosales St., Sta. Ana, Pateros' },
+  { id: 'Masikap Health Center', name: 'Masikap Health Center', address: 'Masikap Complex, Sta. Ana, Pateros' },
+  { id: 'Quintin de Borja Health Center', name: 'Quintin de Borja Health Center', address: 'G. de Borja St., Aguho, Pateros' },
+  { id: 'Mayor Moises R. Flores Health Center', name: 'Mayor Moises R. Flores Health Center', address: 'P. Herrera St., San Pedro, Pateros' },
+  { id: 'Mayor Delfin C. Salonga Health Center', name: 'Mayor Delfin C. Salonga Health Center', address: 'Emerald Ave., Emerald Subdivision, Sto. Rosario, Pateros' },
+];
+
 export default function CheckupApplication() {
   const { user } = useAuth();
+  const offline = useOfflineStatus();
+  const dark = useSettings().colorScheme === 'dark';
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<ApplicationToast>({ visible: false, message: '', type: 'error' });
   const [checkUpForm, setCheckUpForm] = useState({
@@ -40,13 +58,19 @@ export default function CheckupApplication() {
   const [centerId, setCenterId] = useState('');
   const [checkupError, setCheckupError] = useState('');
   const [refreshCheckup, setRefreshCheckup] = useState(0);
-  const [checkupFeedback, setCheckupFeedback] = useState<{ rating: number; comments: string } | null>(null);
+  const [checkupFeedback, setCheckupFeedback] = useState<{ appointmentId: string; rating: number; comments: string } | null>(null);
   const [feedbackRating, setFeedbackRating] = useState(0);
   const [feedbackComments, setFeedbackComments] = useState('');
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackError, setFeedbackError] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const token = user?.token;
+
+  useEffect(() => subscribeToOfflineSubmissionSync((result) => {
+    if (result.url === `${API_BASE_URL}/api/checkup-appointments` && result.userId === user?.id) {
+      setRefreshCheckup(value => value + 1);
+    }
+  }), [user?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -64,17 +88,32 @@ export default function CheckupApplication() {
           if (!controller.signal.aborted) setCheckup(result);
         })
         .catch((error) => {
-          if (!controller.signal.aborted)
-            setCheckupError(error instanceof TypeError ? 'Hindi makakonekta. Subukan ulit.' : error.message);
+          if (!controller.signal.aborted) {
+            const connectionUnavailable = offline || isNetworkUnavailable(error);
+            if (connectionUnavailable) {
+              setCheckup((current) => current ?? {
+                appointment: null,
+                centers: OFFLINE_HEALTH_CENTERS,
+                eligibilityMessage: null,
+              });
+            }
+            setCheckupError(connectionUnavailable
+              ? 'Walang internet. Maaari mong isumite ang form; isi-sync ito kapag nakakonekta ka na.'
+              : error instanceof Error ? error.message : 'Hindi makakonekta. Subukan ulit.');
+          }
         });
       return () => controller.abort();
       // A refresh also reloads the focused screen.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [token, refreshCheckup]),
+    }, [token, refreshCheckup, offline]),
   );
 
-  const appointment = checkup?.appointment;
+  const effectiveCheckup = checkup ?? (offline
+    ? { appointment: null, centers: OFFLINE_HEALTH_CENTERS, eligibilityMessage: null }
+    : null);
+  const appointment = effectiveCheckup?.appointment;
   const activeAppointment = appointment?.status === 'Pending' || appointment?.status === 'Confirmed';
+  const feedbackForAppointment = appointment?.id === checkupFeedback?.appointmentId ? checkupFeedback : null;
 
   useEffect(() => {
     if (!token || appointment?.status !== 'Completed') {
@@ -86,7 +125,7 @@ export default function CheckupApplication() {
     }).then(async (response) => {
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Hindi ma-load ang feedback.');
-      if (!controller.signal.aborted && data.feedback) setCheckupFeedback(data.feedback);
+      if (!controller.signal.aborted && data.feedback) setCheckupFeedback({ ...data.feedback, appointmentId: appointment.id });
     }).catch((error) => {
       if (!controller.signal.aborted) setFeedbackError(error instanceof Error ? error.message : 'Hindi ma-load ang feedback.');
     });
@@ -104,7 +143,7 @@ export default function CheckupApplication() {
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Hindi naipadala ang feedback.');
-      setCheckupFeedback(data.feedback);
+      setCheckupFeedback({ ...data.feedback, appointmentId: appointment.id });
       setFeedbackOpen(false);
     } catch (error) {
       setFeedbackError(error instanceof Error ? error.message : 'Hindi naipadala ang feedback.');
@@ -170,18 +209,34 @@ export default function CheckupApplication() {
       setToast({ visible: true, message: 'Pakilagay kung bakit ka magpapa-check-up.', type: 'error' });
       return;
     }
-    if (!token || !checkup || activeAppointment || submitting) return;
+    if (!token || !effectiveCheckup || activeAppointment || submitting) return;
     if (!centerId) {
       setToast({ visible: true, message: 'Piliin ang health center.', type: 'error' });
       return;
     }
     setSubmitting(true);
     try {
-      const result = await checkupRequest<{ appointment: Appointment }>(token, '', 'POST', {
-        ...checkUpForm,
-        centerId,
-      });
-      setCheckup({ ...checkup, appointment: result.appointment });
+      const result = await checkupRequest<{ appointment: Appointment; offlineQueued?: boolean }>(
+        token,
+        '',
+        'POST',
+        { ...checkUpForm, centerId },
+        undefined,
+        user?.id,
+        (id) => ({
+          offlineQueued: true,
+          appointment: {
+            id: `offline-${id}`,
+            center_id: centerId,
+            center_name: effectiveCheckup?.centers.find((center) => center.id === centerId)?.name,
+            status: 'Pending',
+            scheduled_at: null,
+            review_note: 'Naka-save sa device at isi-sync kapag may internet na.',
+            offline_queued: true,
+          },
+        }),
+      );
+      setCheckup({ ...effectiveCheckup, appointment: result.appointment });
       setCheckUpForm((current) => ({
         ...current,
         emergencyContact: '',
@@ -192,9 +247,17 @@ export default function CheckupApplication() {
         previousMedicalHistory: '',
         reasonForConsultation: '',
       }));
+      if (result.offlineQueued) {
+        Alert.alert(
+          'Naka-save sa device',
+          'Naka-save ang check-up request mo. Awtomatiko itong isi-sync kapag may internet connection na ulit.',
+        );
+      }
       setToast({
-        visible: true,
-        message: 'Na-submit na ang check-up request mo. Hintayin ang confirmed schedule.',
+        visible: !result.offlineQueued,
+        message: result.offlineQueued
+          ? 'Naka-save ang check-up request. Isi-sync ito kapag online ka na.'
+          : 'Na-submit na ang check-up request mo. Hintayin ang confirmed schedule.',
         type: 'success',
       });
     } catch (error) {
@@ -221,55 +284,63 @@ export default function CheckupApplication() {
       toast={toast}
       hideToast={() => setToast((prev) => ({ ...prev, visible: false }))}
       requiresEligibility={false}
+      footer={effectiveCheckup && !activeAppointment && token ? (
+        <TouchableOpacity
+          style={[s.submitButton, submitting && s.submitButtonDisabled]}
+          onPress={handleSubmit}
+          activeOpacity={0.9}
+          disabled={submitting}
+        >
+          {submitting ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Text style={s.submitText}>I-submit ang application</Text>
+          )}
+        </TouchableOpacity>
+      ) : undefined}
     >
-      {appointment ? (
+      {appointment && !feedbackForAppointment ? (
         <>
         <ServiceReceiptCard
           title="Check-up appointment"
           status={appointment.status}
-          statusLabel={appointmentStatus[appointment.status]}
+          statusLabel={appointment.offline_queued
+            ? 'Naka-save sa device · Isi-sync kapag online'
+            : appointmentStatus[appointment.status]}
           reference={appointment.id}
           date={appointment.scheduled_at}
           dateLabel="Appointment schedule"
           showTime
-          details={[{ label: 'Health center', value: checkup?.centers.find(center => center.id === appointment.center_id)?.name || appointment.center_name }]}
+          details={[{ label: 'Health center', value: effectiveCheckup?.centers.find(center => center.id === appointment.center_id)?.name || appointment.center_name }]}
           note={appointment.review_note}
         >
           <Text style={styles.centerAddress}>Hintayin ang confirmed na petsa at oras bago pumunta. Kung first visit mo, magdala ng long brown envelope.</Text>
           {!!checkupError && <Text accessibilityRole="alert" style={styles.centerAddress}>{checkupError}</Text>}
-          {token && <TouchableOpacity accessibilityRole="button" style={styles.recheckButton} onPress={() => setRefreshCheckup(value => value + 1)}><Text style={styles.recheckText}>I-refresh ang status</Text></TouchableOpacity>}
+          {token && <TouchableOpacity accessibilityRole="button" style={[styles.recheckButton, dark && styles.recheckButtonDark]} onPress={() => setRefreshCheckup(value => value + 1)}><Text style={styles.recheckText}>I-refresh ang status</Text></TouchableOpacity>}
         </ServiceReceiptCard>
         {appointment.status === 'Completed' && token && (
-          <View style={styles.feedbackCard}>
-            {checkupFeedback ? (
-              <>
-                <Text style={styles.centerTitle}>Salamat sa feedback mo</Text>
-                <Text style={styles.centerAddress}>Salamat sa feedback mo. Rating: {checkupFeedback.rating}/5</Text>
-                <Text style={styles.centerAddress}>{checkupFeedback.comments}</Text>
-              </>
-            ) : (
-              <TouchableOpacity accessibilityRole="button" style={styles.feedbackButton} onPress={() => setFeedbackOpen(true)}><Text style={styles.feedbackButtonText}>Give feedback</Text></TouchableOpacity>
-            )}
+          <View style={[styles.feedbackCard, dark && styles.feedbackCardDark]}>
+            <TouchableOpacity accessibilityRole="button" style={styles.feedbackButton} onPress={() => setFeedbackOpen(true)}><Text style={styles.feedbackButtonText}>Give feedback</Text></TouchableOpacity>
           </View>
         )}
         <ServiceFeedbackSheet visible={feedbackOpen} title="Check-up appointment" rating={feedbackRating} comments={feedbackComments} saving={feedbackSaving} error={feedbackError} onRating={setFeedbackRating} onComments={setFeedbackComments} onClose={() => setFeedbackOpen(false)} onSubmit={() => void submitCheckupFeedback()} />
         </>
-      ) : (
-        <View style={styles.centerCard}>
+      ) : !feedbackForAppointment ? (
+        <View style={[styles.centerCard, dark && styles.centerCardDark]}>
           <Text style={styles.centerTitle} accessibilityLiveRegion="polite">Request para sa check-up</Text>
           <Text style={styles.centerAddress}>Pumili ng health center. Kung first visit mo, magdala ng long brown envelope sa confirmed na schedule.</Text>
           {!token && <Text style={styles.centerAddress}>Mag-log in ulit para makapag-request.</Text>}
           {!!checkupError && <Text accessibilityRole="alert" style={styles.centerAddress}>{checkupError}</Text>}
-          {token && <TouchableOpacity accessibilityRole="button" style={styles.recheckButton} onPress={() => setRefreshCheckup(value => value + 1)}><Text style={styles.recheckText}>I-refresh ang status</Text></TouchableOpacity>}
+          {token && <TouchableOpacity accessibilityRole="button" style={[styles.recheckButton, dark && styles.recheckButtonDark]} onPress={() => setRefreshCheckup(value => value + 1)}><Text style={styles.recheckText}>I-refresh ang status</Text></TouchableOpacity>}
         </View>
-      )}
+      ) : null}
 
-      {checkup?.eligibilityMessage && !activeAppointment && (
+      {effectiveCheckup?.eligibilityMessage && !activeAppointment && (
         <Text accessibilityRole="alert" style={styles.centerAddress}>
-          {checkup.eligibilityMessage}
+          {effectiveCheckup.eligibilityMessage}
         </Text>
       )}
-      {!activeAppointment && checkup && !checkup.eligibilityMessage && (
+      {!activeAppointment && effectiveCheckup && !effectiveCheckup.eligibilityMessage && (
         <>
           <Text style={s.formCaption}>Personal na impormasyon</Text>
           <View style={s.fieldRow}>
@@ -417,15 +488,15 @@ export default function CheckupApplication() {
             />
           </View>
 
-          <View style={styles.centerCard}>
+          <View style={[styles.centerCard, dark && styles.centerCardDark]}>
             <Text style={styles.centerTitle}>Piliin ang health center</Text>
-            {checkup?.centers.map((center) => (
+            {effectiveCheckup?.centers.map((center) => (
               <TouchableOpacity
                 key={center.id}
                 accessibilityRole="radio"
                 accessibilityState={{ checked: centerId === center.id }}
                 onPress={() => setCenterId(center.id)}
-                style={styles.centerCard}
+                style={[styles.centerCard, dark && styles.centerCardDark]}
               >
                 <Text style={styles.centerName}>
                   {centerId === center.id ? 'Napili: ' : ''}
@@ -437,25 +508,12 @@ export default function CheckupApplication() {
           </View>
         </>
       )}
-      {checkup && !activeAppointment && token && (
-        <TouchableOpacity
-          style={[s.submitButton, submitting && s.submitButtonDisabled]}
-          onPress={handleSubmit}
-          activeOpacity={0.9}
-          disabled={submitting}
-        >
-          {submitting ? (
-            <ActivityIndicator color="#FFFFFF" size="small" />
-          ) : (
-            <Text style={s.submitText}>I-submit ang application</Text>
-          )}
-        </TouchableOpacity>
-      )}
     </ApplicationLayout>
   );
 }
 
 const styles = StyleSheet.create({
+  darkText: { color: '#FFFFFF' },
   centerCard: {
     marginTop: 10,
     borderWidth: 1,
@@ -464,7 +522,9 @@ const styles = StyleSheet.create({
     padding: 14,
     backgroundColor: '#F8FCF9',
   },
+  centerCardDark: { backgroundColor: '#19231D', borderColor: '#33483A' },
   feedbackCard: { marginTop: 14, borderWidth: 1, borderColor: '#DCE7D8', borderRadius: 16, padding: 14, backgroundColor: '#FFFFFF', gap: 9 },
+  feedbackCardDark: { backgroundColor: '#19231D', borderColor: '#33483A' },
   ratingRow: { flexDirection: 'row', gap: 8 },
   ratingStar: { fontSize: 30, color: '#B8C8BD' },
   ratingStarSelected: { color: '#E0A526' },
@@ -487,6 +547,7 @@ const styles = StyleSheet.create({
     minWidth: 70,
     alignItems: 'center',
   },
+  recheckButtonDark: { backgroundColor: '#284333', borderColor: '#33483A' },
   recheckText: {
     fontFamily: 'InterBody',
     fontWeight: '700',
